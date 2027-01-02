@@ -10,6 +10,7 @@ import { Interaction } from "../../pi-better-ui/src/interaction.ts";
 import { registerLocalSessions } from "../lib/local-session-terminal.mjs";
 import { localSessionDirectory } from "../lib/local-session-discovery.mjs";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
+import { splitParentHandoff, splitParentPlan } from "../../pi-better-goal/test/fixtures/split-parent-1425.ts";
 import "../../pi-better-subagents/tests/isolate-registry.mjs";
 
 async function localConversation(t, cwd) {
@@ -74,6 +75,8 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     if (!daemon) t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
     const sessionId = "parent", branchId = "launch", id = "sa_test_1";
     const callbackOrigin = { cwd, sessionId, branchId };
+    const skillDir = join(cwd, "skills", "rush-issues");
+    const skillPath = join(skillDir, "SKILL.md");
     const dir = join(cwd, "subagents/runs", id);
     mkdirSync(dir, { recursive: true });
     const worker = { id, sessionId: id, name: "Worker", model: "openai/gpt-6.2-sol", effort: "xhigh", status: "running", spawnPid: process.pid,
@@ -135,13 +138,14 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         ui: { theme, notify() {}, setStatus() {}, setWidget(key, value) { widgets.set(key, value); },
             getEditorComponent() { return this.factory; }, setEditorComponent(f) { this.factory = f; } } };
     const pi = { events, registerTool: tool => tools.set(tool.name, tool), registerCommand() {},
+        getCommands: () => [{ name: "skill:rush-issues", source: "skill", sourceInfo: { path: skillPath } }],
         on(key, fn) { if (!handlers.has(key)) handlers.set(key, []); handlers.get(key).push(fn); },
         getActiveTools: () => [], getAllTools: () => [], setActiveTools() {},
         appendEntry(customType, data) { entries.push({ type: "custom", id: String(entries.length), parentId: entries.at(-1).id, customType, data }); },
         sendMessage(message) { messages.push(message); }, sendUserMessage(message) { messages.push(message); } };
     const flush = () => new Promise(resolve => setImmediate(resolve));
-    async function emit(type) {
-        for (const fn of handlers.get(type) ?? []) await fn({ type }, ctx);
+    async function emit(type, event = {}) {
+        for (const fn of handlers.get(type) ?? []) await fn({ type, ...event }, ctx);
         await flush();
     }
     const activity = async () => (await tools.get("get_background_activity").execute("check", {}, undefined, undefined, ctx)).details;
@@ -300,4 +304,57 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         assert.equal(messages.length, before + 1);
     }
     assert.match(render(), /todo.*0\/1 complete/);
+
+    // Use the same owning host and its live panel to observe the issue handoff.
+    const { workflowEntry } = await import("../../pi-better-goal/src/workflow.ts");
+    const runDir = join(cwd, "run-1"), planPath = join(runDir, "task-plan.json");
+    const evidencePath = join(runDir, "scheduler.json"), checksPath = join(runDir, "scheduler-checks");
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(join(skillDir, "scripts"), { recursive: true });
+    writeFileSync(skillPath, "---\nname: rush-issues\nmetadata:\n  workflow-role: coordinator\n---\n# Rush issues\n");
+    writeFileSync(join(skillDir, "scripts", "next-actions.mjs"), `
+import { appendFileSync, readFileSync } from "node:fs";
+if (!process.argv.includes("--peek")) process.exit(2);
+appendFileSync(${JSON.stringify(checksPath)}, "x");
+process.stdout.write(readFileSync(${JSON.stringify(evidencePath)}, "utf8"));
+process.exitCode = 1;
+`);
+    writeFileSync(planPath, JSON.stringify(splitParentPlan()));
+    const workflow = { name: "rush-issues", path: skillPath, role: "coordinator", planOwner: "workflow" };
+    const issueGoal = createGoalSnapshot("/skill:rush-issues #1425", null, undefined,
+        { name: "skill:rush-issues", path: skillPath, source: "skill", args: "#1425" });
+    pi.appendEntry("pi-better-workflow", workflowEntry(workflow));
+    pi.appendEntry("pi-better-workflow-plan", { version: 1, kind: "set", owner: workflow.name, path: planPath, runId: "run-1" });
+    pi.appendEntry("pi-better-goal", goalSetEntry({ ...issueGoal, workflowBinding: workflow }, "command"));
+    await emit("session_tree");
+
+    const handoff = splitParentHandoff();
+    const { reason: _reason, resumeRequired: _resume, ...legacyHandoff } = handoff;
+    writeFileSync(evidencePath, JSON.stringify({ busy: 0, waiting: [], due: [legacyHandoff] }));
+    const sent = messages.length;
+    assert.deepEqual((await execute("release_workflow", {})).details, { released: false, goalPaused: false });
+    assert.match(render(), /does not verify/);
+
+    writeFileSync(evidencePath, JSON.stringify({ busy: 0, waiting: [], due: [handoff] }));
+    assert.equal((await execute("release_workflow", {})).details.goalPaused, true);
+    const assertHandoff = async () => {
+        const current = await decision();
+        assert.equal(current.state, "stalled");
+        assert.match(current.reason, /Review stopped on #1427.*4\/8 completed/);
+        const screen = render(76).replace(/\s+/g, " ");
+        assert.match(screen, /#1428 depends on #1427/);
+        assert.match(screen, /#1447 depends on #1427, #1428/);
+        assert.match(screen, /#1429 acceptance depends on #1447/);
+        assert.match(screen, /recheck acceptance for #1429/);
+        return current;
+    };
+    const live = await assertHandoff();
+    await emit("session_start", { reason: "startup" });
+    panel = undefined;
+    assert.deepEqual(await assertHandoff(), live);
+    const readsAfterStartup = historyReads;
+    for (let i = 0; i < 60; i++) assert.match(render(40), /#1429/);
+    assert.equal(historyReads, readsAfterStartup);
+    assert.equal(readFileSync(checksPath, "utf8"), "xx", "only the two explicit release checks ran the scheduler");
+    assert.equal(messages.length, sent, "handoff, startup and redraw leave dispatch with its existing owner");
 });

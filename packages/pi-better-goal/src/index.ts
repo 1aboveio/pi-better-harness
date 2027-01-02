@@ -584,12 +584,12 @@ function installGoal(pi: ExtensionAPI): void {
     const waiting = result.kind === "wait" && result.wakeAt !== undefined && result.wakeAt > Date.now();
     decisionObservation = {
       state: result.kind === "human" && !result.reviewSummary ? "needs-input" : waiting ? "waiting" : "stalled",
-      owner: result.kind === "human" && !result.reviewSummary ? "You" : owner,
       reason: refusal ? `Workflow remains bound. ${refusal}` : result.reason,
+      owner: result.kind === "human" && !result.reviewSummary ? "You" : owner,
       nextAction: refusal ? "Check the bound workflow's remaining actions again before requesting handoff."
-        : waiting ? `Recheck the scheduler at ${new Date(result.wakeAt!).toISOString()}.`
+        : result.nextAction ?? (waiting ? `Recheck the scheduler at ${new Date(result.wakeAt!).toISOString()}.`
         : result.kind === "human" ? (result.humanNeed || result.reason)
-        : ready ? result.reason : "Check the original workflow and scheduler evidence.",
+        : ready ? result.reason : "Check the original workflow and scheduler evidence."),
       ...(result.key && { actionKey: result.key }), ...(waiting && { waitUntil: result.wakeAt }),
       ...(refusal && { handoffRefused: true }),
     };
@@ -2016,6 +2016,7 @@ function installGoal(pi: ExtensionAPI): void {
       }
       const warning = verdict?.allow ? verdict.warning : undefined;
       const need = verdict?.allow ? verdict.humanNeed : undefined;
+      const review = verdict?.allow ? verdict.wake : undefined;
       let resumeCommand: string | undefined;
       let handbackNeed: string | undefined;
       if (goal && need) {
@@ -2026,10 +2027,12 @@ function installGoal(pi: ExtensionAPI): void {
         const boundOwner = workflowOwnerFromSkill(goal.command.name.slice("skill:".length), goal.command.path, registeredSkillPath);
         if (boundOwner?.name === owner.name && boundOwner.path === owner.path) {
           const paused = goalWithStatus(goal, "paused", undefined, "handback");
-          if (verdict?.allow && verdict.reviewSummary) paused.reviewSummary = verdict.reviewSummary;
-          else if (need) handbackNeed = paused.handbackNeed = need;
+          if (review?.reviewSummary) {
+            paused.reviewSummary = review.reviewSummary;
+            if (review.nextAction) paused.reviewNextAction = review.nextAction;
+          } else if (need) handbackNeed = paused.handbackNeed = need;
           const observation: DecisionView = paused.reviewSummary
-            ? { state: "stalled", owner: owner.name, reason: need ?? paused.reviewSummary, nextAction: "Review the findings before using /goal resume." }
+            ? { state: "stalled", owner: owner.name, reason: need ?? paused.reviewSummary, nextAction: paused.reviewNextAction ?? "Review the findings before using /goal resume." }
             : handbackNeed ? { state: "needs-input", owner: "You", reason: handbackNeed, nextAction: handbackNeed }
             : { state: "stalled", owner: owner.name, reason: warning ?? "Workflow handed back unfinished work.", nextAction: "Review the handoff before using /goal resume." };
           setGoal(paused, ctx, "tool", "start", observation);
@@ -2040,7 +2043,7 @@ function installGoal(pi: ExtensionAPI): void {
       const next = handbackNeed ? " Its Goal is paused until the required input is provided."
         : resumeCommand ? ` Its Goal is paused, not complete; the user's go-ahead or /goal resume rebinds /${resumeCommand}.` : "";
       return {
-        content: [{ type: "text", text: `Released ${owner.name} workflow ownership.${next}${warning ? ` ${warning}` : ""}${need ? `\n${need}` : ""}` }],
+        content: [{ type: "text", text: `Released ${owner.name} workflow ownership.${next}${warning ? ` ${warning}` : ""}${need ? `\n${need}` : ""}${review?.nextAction ? `\n${review.nextAction}` : ""}` }],
         details: { released: true, owner: owner.name, goalPaused: resumeCommand !== undefined },
       };
     },
@@ -2506,8 +2509,10 @@ function installGoal(pi: ExtensionAPI): void {
         }
         appendContinuationState({ ...previous, wake: { ...wake, reason } });
         const paused = goalWithStatus(goal, "paused", undefined, "handback");
-        if (result.reviewSummary) paused.reviewSummary = result.reviewSummary;
-        else paused.handbackNeed = result.humanNeed ?? result.reason;
+        if (result.reviewSummary) {
+          paused.reviewSummary = result.reviewSummary;
+          if (result.nextAction) paused.reviewNextAction = result.nextAction;
+        } else paused.handbackNeed = result.humanNeed ?? result.reason;
         setGoal(paused, ctx, "runtime", "start", decisionObservation);
         recordWorkflow(null);
         refreshDecision(ctx, true);

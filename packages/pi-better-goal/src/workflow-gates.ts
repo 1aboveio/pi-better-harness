@@ -38,12 +38,12 @@ export interface SchedulerAction {
 }
 
 export type SchedulerRun =
-  | { ok: true; due: SchedulerAction[] }
+  | { ok: true; due: SchedulerAction[]; activeWork?: string }
   | { ok: false; reason: string };
 
 /** A gate either lets the call through (optionally with a warning when it could not check) or refuses it. */
 export type GateVerdict =
-  | { allow: true; warning?: string; humanNeed?: string; reviewSummary?: string }
+  | { allow: true; warning?: string; humanNeed?: string; wake?: WorkflowWake }
   | { allow: false; message: string; due?: SchedulerAction[]; probeKey?: string; wake?: WorkflowWake };
 
 export interface WorkflowWake {
@@ -54,6 +54,7 @@ export interface WorkflowWake {
   wakeAt?: number;
   humanNeed?: string;
   reviewSummary?: string;
+  nextAction?: string;
   isCurrent: () => boolean;
   milestones?: { runId: string; revision: number; open: string[]; succeeded: string[] };
 }
@@ -204,6 +205,9 @@ function parseSchedulerOutput(stdout: string): SchedulerRun {
     return { ok: false, reason: "the scheduler printed output that is not JSON" };
   }
   if (!isRecord(parsed) || !Array.isArray(parsed.due)) return { ok: false, reason: "the scheduler output has no due list" };
+  const activeWork = parsed.busy ? "The scheduler reports active workers."
+    : parsed.waiting && (!Array.isArray(parsed.waiting) || parsed.waiting.length > 0)
+      ? "The scheduler reports outstanding waits or work queued for capacity." : undefined;
   const due: SchedulerAction[] = [];
   for (const item of parsed.due) {
     // A malformed entry could hide due work, so it invalidates the answer instead of being dropped.
@@ -219,12 +223,11 @@ function parseSchedulerOutput(stdout: string): SchedulerRun {
       ...((typeof item.wakeAt === "string" || typeof item.wakeAt === "number") && { wakeAt: item.wakeAt }),
       ...(Array.isArray(item.settlement) && { settlement: item.settlement }),
       ...(item.action === "handoff" && item.reason === "review-handback" && item.resumeRequired === true &&
-        (!parsed.waiting || (Array.isArray(parsed.waiting) && !parsed.waiting.length)) && !parsed.busy &&
         { reviewHold: { blockers: item.blockers, dependentUnits: item.dependentUnits } }),
       ...(prerequisites.length > 0 && { prerequisites }),
     });
   }
-  return { ok: true, due };
+  return { ok: true, due, ...(activeWork && { activeWork }) };
 }
 
 /**
@@ -389,7 +392,14 @@ export async function completionGate(
       "then call update_goal again once the scheduler reports finish.");
   }
   const open = run.due.filter((action) => action.action !== "finish");
-  if (open.length === 0 && run.due.length > 0) return { allow: true };
+  if (open.length === 0 && run.due.length > 0) {
+    if (owned) {
+      const plan = readPlan(join(located.runDir, "task-plan.json"));
+      const outstanding = plan && outstandingCancelledAcceptance(plan, planUnits(plan) ?? []);
+      if (outstanding) return unverifiedCompletion(owner, outstanding, "Recheck acceptance with the scheduler.");
+    }
+    return { allow: true };
+  }
   if (open.length === 0) {
     // Nothing due means workers are still running, not that the run is done.
     return {
@@ -427,6 +437,38 @@ function humanNeed(unit: Record<string, unknown> | undefined): string | undefine
   return unit.humanNeed.trim() || undefined;
 }
 
+function cancelled(unit: Record<string, unknown>): boolean {
+  return unit.status === "cancelled" || unit.status === "canceled";
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function planActiveWork(rows: Iterable<unknown>): string | undefined {
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const id = String(row.id ?? row.issue);
+    if (row.worker != null && row.worker !== "") return `Unit ${id} still has a worker recorded.`;
+    if (row.acceptanceStatus !== "failed" && isRecord(row.acceptanceWait) && text(row.acceptanceWait.gate) && text(row.acceptanceWait.watch)) {
+      return `Unit ${id} is awaiting ${row.acceptanceWait.gate} on watch ${row.acceptanceWait.watch}.`;
+    }
+  }
+}
+
+function handoffActivity(plan: Record<string, unknown>, rows: Iterable<unknown>): string | undefined {
+  return planActiveWork(rows) ?? (Array.isArray(plan.excluded) ? planActiveWork(plan.excluded) : undefined);
+}
+
+function hasReviewOrSplit(units: unknown[]): boolean {
+  return units.some(unit => isRecord(unit) && (unit.blockedReason === "review-handback" || cancelled(unit)));
+}
+
+function refusedHandoff(reason: string, wake?: WorkflowWake, probeKey?: string): GateVerdict {
+  return { allow: false, message: `Workflow not released. The Goal stays active. ${reason} Recheck the bound workflow before requesting handoff.`,
+    ...(wake && { wake }), ...(probeKey && { probeKey }) };
+}
+
 /**
  * A verified review stop or human decision pauses the Goal. Keep the same verdict as idle wake.
  */
@@ -437,11 +479,20 @@ export async function pauseGate(
 ): Promise<GateVerdict> {
   const branch = Array.from(entries);
   const located = locateRun(branch, owner);
-  if ("missing" in located) return unchecked(`${located.problem}, so the run was not checked`);
+  if ("missing" in located) {
+    const binding = schedulerOwnsCompletion(owner) && boundPlanEntry(branch, owner);
+    const saved = binding && readPlan(binding.path);
+    const rows = saved && planUnits(saved);
+    if (saved && rows && (hasReviewOrSplit(rows) || handoffActivity(saved, rows))) return refusedHandoff(`${located.problem}.`);
+    return unchecked(`${located.problem}, so the run was not checked`);
+  }
   const current = workflowInputs(located, branch, options.getEntries ?? (() => Array.isArray(entries) ? entries : branch), owner);
   const plan = readPlan(join(located.runDir, "task-plan.json"));
   const units = planUnits(plan);
-  if (!plan || !units) return unchecked(`could not read the ${owner.name} task plan`);
+  if (!plan || !units) {
+    if (schedulerOwnsCompletion(owner)) return refusedHandoff(`Could not read the ${owner.name} task plan.`);
+    return unchecked(`could not read the ${owner.name} task plan`);
+  }
   const evidence = current && readWorkflowEvidence(located, branch, owner, plan, units, current);
   const { run, probeKey } = evidence
     ? await checkWorkflowScheduler(evidence, undefined, options.timeoutMs)
@@ -449,9 +500,23 @@ export async function pauseGate(
   if (evidence && !evidence.isCurrent()) {
     return { allow: false, message: "Workflow not released: the bound workflow inputs changed during the release check." };
   }
-  if (!run.ok) return unchecked(`could not check the ${owner.name} run (${run.reason})`);
-  const wake = evidence && classifyWorkflowWake(evidence, run.due);
-  if (wake?.kind === "human") return { allow: true, humanNeed: wake.reason, ...(wake.reviewSummary && { reviewSummary: wake.reviewSummary }) };
+  const activeWork = handoffActivity(plan, units);
+  if (!run.ok) {
+    if (activeWork || hasReviewOrSplit(units)) return refusedHandoff(activeWork ?? run.reason);
+    return unchecked(`could not check the ${owner.name} run (${run.reason})`);
+  }
+  const activity = run.activeWork ?? activeWork;
+  const wake = evidence && classifyWorkflowWake(evidence, run.due, activity);
+  if (wake?.kind === "human") return { allow: true, wake, humanNeed: wake.reason };
+  const hasAction = run.due.some(action => !NON_ACTIONABLE.has(action.action));
+  if (!hasAction) {
+    const finishing = schedulerOwnsCompletion(owner) && run.due.length > 0 && run.due.every(action => action.action === "finish");
+    const outstanding = finishing ? outstandingCancelledAcceptance(plan, units) : undefined;
+    if (activity || outstanding || run.due.some(action => action.action === "handoff") || (!run.due.length && hasReviewOrSplit(units))) {
+      return refusedHandoff(activity ?? (outstanding && `${outstanding}.`) ?? wake?.reason ?? "The scheduler handoff does not verify the blockers for every open item.",
+        outstanding ? undefined : wake || undefined, probeKey);
+    }
+  }
 
   const refusals: string[] = [];
   const needs = new Map<string, string>();
@@ -480,9 +545,10 @@ export async function pauseGate(
         : `unit ${id} is blocked ${unit.blockedReason}; the run retries it itself (${action.action})`
       : `unit ${id} is ${status || "unfinished"} with ${action.action} due`);
   }
-  if (refusals.length === 0) return { allow: true, ...(needs.size > 0 && {
-    humanNeed: [...needs.values()].join("\n"),
-  }) };
+  if (refusals.length === 0) {
+    if (activity) return refusedHandoff(activity, wake || undefined, probeKey);
+    return { allow: true, ...(needs.size > 0 && { humanNeed: [...needs.values()].join("\n") }) };
+  }
   return {
     allow: false,
     message: `Workflow not released: the ${owner.name} run still has work it can do itself, so the goal stays active.\n` +
@@ -653,29 +719,88 @@ async function checkWorkflowScheduler(
   }
 }
 
-function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): { reason: string; reviewSummary?: string } | undefined {
+// Match the scheduler's explicit scope-removal contract against the bound plan.
+function removedUnits(plan: WorkflowEvidence["plan"]): Set<unknown> {
+  const decisions = Array.isArray(plan.decisions) ? plan.decisions.filter(isRecord) : [];
+  const superseded = new Set(decisions.map(decision => decision.supersedes));
+  const removed = new Set<unknown>();
+  for (const { id, source, humanWords, changes, removedUnits: units } of decisions) {
+    if (source === "user" && text(id) && text(humanWords) && text(changes) && !superseded.has(id) && Array.isArray(units)) {
+      for (const unit of units) removed.add(unit);
+    }
+  }
+  return removed;
+}
+
+function outstandingCancelledAcceptance(plan: WorkflowEvidence["plan"], units: unknown[]): string | undefined {
+  const cancelledIds = units.filter(isRecord).filter(cancelled).map(unit => String(unit.id));
+  if (!cancelledIds.length) return undefined;
+  const removed = removedUnits(plan);
+  const outstanding = cancelledIds.filter(id => !removed.has(id));
+  if (outstanding.length) return `acceptance remains open for ${outstanding.map(id => `#${id}`).join(", ")}`;
+}
+
+function qualifiedIssueRef(value: unknown) {
+  if (typeof value !== "string") return undefined;
+  const ref = value.trim();
+  return /^([^/\s#]+\/[^/\s#]+)#(\d+)$/.exec(ref) ??
+    /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/issues\/(\d+)\b/.exec(ref) ?? undefined;
+}
+
+/** Follow the scheduler's issue, ref, id order. Keep the raw ID for settlement. */
+function excludedPrerequisiteId(item: Record<string, unknown>, id: string, repo?: string): string | undefined {
+  for (const value of [item.issue, item.ref, item.id]) {
+    if (value == null) continue;
+    const text = String(value).trim();
+    const qualified = qualifiedIssueRef(text);
+    if (qualified && qualified[1] !== repo) return undefined;
+    const digits = qualified?.[2] ?? (repo ? /^#?(\d+)$/.exec(text)?.[1] : undefined);
+    if (digits === undefined) continue;
+    const number = Number(digits);
+    return Number.isSafeInteger(number) && number > 0 ? String(number) : undefined;
+  }
+  // A plan without a repository can still name an exclusion by a local number.
+  return /^#\d+$/.test(id) ? id.slice(1) : undefined;
+}
+
+function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<WorkflowWake, "reason" | "reviewSummary" | "nextAction"> | undefined {
   if (action.unit !== null || !action.settlement?.length) return undefined;
-  const covered = new Set<string>();
+  const covered = new Map<string, string>();
   const needs: string[] = [];
   const roots = new Set<string>();
   const reviews: string[] = [];
-  const dependents = new Set<string>();
-  const children = new Map<string, string[]>();
+  const dependents = new Map<string, unknown[]>();
+  const acceptance = new Set<string>();
+  const removed = removedUnits(evidence.plan);
   const excluded = new Map<string, Record<string, unknown>>();
+  const excludedAliases = new Map<string, string>();
   if (action.reviewHold && Array.isArray(evidence.plan.excluded)) {
+    const { specLocator, spec, specUrl } = evidence.plan;
+    const repo = (qualifiedIssueRef(specLocator) ?? qualifiedIssueRef(spec) ?? qualifiedIssueRef(specUrl))?.[1];
     for (const item of evidence.plan.excluded) {
       if (!isRecord(item)) return undefined;
       const id = String(item.issue ?? item.id);
       if (excluded.has(id) || evidence.units.has(id)) return undefined;
       excluded.set(id, item);
+      const bare = excludedPrerequisiteId(item, id, repo);
+      if (bare !== undefined && bare !== id) {
+        if (excludedAliases.has(bare) || evidence.units.has(bare)) return undefined;
+        excludedAliases.set(bare, id);
+      }
     }
   }
   for (const row of action.settlement) {
-    if (!isRecord(row) || typeof row.unit !== "string" || covered.has(row.unit)) return undefined;
-    covered.add(row.unit);
+    if (!isRecord(row) || !text(row.unit) || !text(row.status) || covered.has(row.unit)) return undefined;
+    covered.set(row.unit, row.status);
     const unit = evidence.units.get(row.unit);
     if (row.status === "delivered" || row.status === "removed") {
-      if (unit && !FINISHED_STATUSES.has(String(unit.status))) return undefined;
+      if (unit && (row.status === "delivered" ? unit.status !== "succeeded" : !cancelled(unit) || !removed.has(row.unit))) return undefined;
+      if (!unit && action.reviewHold) {
+        const item = excluded.get(row.unit);
+        if (!item || (row.status === "delivered"
+          ? item.acceptanceStatus !== "passed" || !text(item.acceptanceEvidence)
+          : !removed.has(row.unit))) return undefined;
+      }
       continue;
     }
     const item = unit ?? excluded.get(row.unit);
@@ -690,29 +815,62 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): { rea
       roots.add(row.unit);
       reviews.push(`#${row.unit}`);
     } else {
-      if ((unit.status !== "pending" && unit.status !== "in-flight") || !Array.isArray(unit.dependsOn)) return undefined;
-      dependents.add(row.unit);
-      for (const parent of unit.dependsOn) {
-        const id = String(parent);
-        if (!children.has(id)) children.set(id, []);
-        children.get(id)!.push(row.unit);
+      if ((unit.status !== "pending" && unit.status !== "in-flight" && !cancelled(unit)) || !Array.isArray(unit.dependsOn)) return undefined;
+      if (cancelled(unit)) acceptance.add(row.unit);
+      dependents.set(row.unit, unit.dependsOn);
+    }
+  }
+  for (const [id, unit] of evidence.units) if ((action.reviewHold || unit.status !== "succeeded") && !covered.has(id)) return undefined;
+  if (!action.reviewHold) return needs.length ? { reason: `Workflow awaits human action:\n${needs.join("\n")}` } : undefined;
+  const matches = (ids: unknown, expected: { size: number; has(id: string): boolean }) => Array.isArray(ids) && ids.length === expected.size &&
+    new Set(ids).size === ids.length && ids.every(id => expected.has(id));
+  if (!reviews.length || !matches(action.reviewHold.blockers, roots) || !matches(action.reviewHold.dependentUnits, dependents)) return undefined;
+  for (const id of excluded.keys()) if (!covered.has(id) || excludedAliases.has(id)) return undefined;
+
+  // Every open dependency must resolve to a verified root through the actual plan edges.
+  const children = new Map<string, string[]>();
+  const remaining = new Map<string, number>();
+  const edges = new Map<string, string>();
+  for (const [id, parents] of dependents) {
+    if (!parents.every(parent => text(parent) || Number.isSafeInteger(parent))) return undefined;
+    const blocked: string[] = [];
+    for (const parent of new Set(parents.map(String))) {
+      if (roots.has(parent) || dependents.has(parent)) {
+        blocked.push(parent);
+        const downstream = children.get(parent) ?? [];
+        downstream.push(id);
+        children.set(parent, downstream);
+      } else {
+        const status = covered.get(parent);
+        // Only a delivered exclusion can satisfy a bare prerequisite through this alias.
+        const exclusion = excludedAliases.get(parent);
+        if (status !== "delivered" && status !== "removed" && (exclusion === undefined || covered.get(exclusion) !== "delivered")) return undefined;
+      }
+    }
+    if (!blocked.length) return undefined;
+    remaining.set(id, blocked.length);
+    edges.set(id, `#${id}${acceptance.has(id) ? " acceptance" : ""} depends on ${blocked.map(parent => `#${parent}`).join(", ")}.`);
+  }
+  const chain: string[] = [];
+  for (const prerequisite of roots) {
+    for (const child of children.get(prerequisite) ?? []) {
+      const count = remaining.get(child)! - 1;
+      if (count) remaining.set(child, count);
+      else {
+        remaining.delete(child);
+        roots.add(child);
+        chain.push(edges.get(child)!);
       }
     }
   }
-  if (evidence.milestones.open.some((id) => !covered.has(id))) return undefined;
-  if (!action.reviewHold) return needs.length ? { reason: `Workflow awaits human action:\n${needs.join("\n")}` } : undefined;
-  const matches = (ids: unknown, expected: Set<string>) => Array.isArray(ids) && ids.length === expected.size &&
-    new Set(ids).size === ids.length && ids.every(id => expected.has(id));
-  if (!reviews.length || !matches(action.reviewHold.blockers, roots) || !matches(action.reviewHold.dependentUnits, dependents)) return undefined;
-  for (const id of excluded.keys()) if (!covered.has(id)) return undefined;
-  // Validate the scheduler's claim against the saved graph, including indirect dependencies.
-  const reached = new Set(roots);
-  for (const parent of reached) for (const child of children.get(parent) ?? []) reached.add(child);
-  for (const id of dependents) if (!reached.has(id)) return undefined;
+  if (remaining.size) return undefined;
   const { succeeded, open } = evidence.milestones;
-  const progress = `${succeeded.length}/${succeeded.length + open.length} completed`;
+  const progress = `${succeeded.length}/${succeeded.length + open.length + acceptance.size} completed`;
   const reviewSummary = `Review stopped on ${reviews.join(", ")} · ${dependents.size} dependent task${dependents.size === 1 ? "" : "s"} blocked · ${progress}`;
-  return { reviewSummary, reason: [reviewSummary, ...needs].join("\n") };
+  const recheck = [...acceptance].map(id => `#${id}`).join(", ");
+  return { reviewSummary, reason: [reviewSummary, ...chain, ...needs].join("\n"), ...(recheck && {
+    nextAction: `Use /goal resume to address the review findings on ${reviews.join(", ")}, then recheck acceptance for ${recheck} once its dependencies clear.`,
+  }) };
 }
 
 const NON_ACTIONABLE = new Set(["handoff", "finish", "wait", "sync"]);
@@ -734,11 +892,12 @@ function actionIdentity(evidence: WorkflowEvidence, { action, unit, detail, prer
     dependencies, parents, prerequisites, reported, records, retry]);
 }
 
-function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]): WorkflowWake {
+function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[], activeWork?: string): WorkflowWake {
   const { located, isCurrent, milestones } = evidence;
   const run = [located.planPath, located.runId];
   const wake = { isCurrent, milestones };
   if (due.length === 1 && due[0]!.action === "handoff") {
+    if (activeWork) return { ...wake, kind: "unknown", reason: activeWork };
     const need = handoffNeed(evidence, due[0]!);
     return need ? { ...wake, kind: "human", ...need, humanNeed: need.reason }
       : { ...wake, kind: "unknown", reason: "The scheduler handoff does not verify the blockers for every open item." };
@@ -780,7 +939,9 @@ export async function workflowWake(
   const { run } = await checkWorkflowScheduler(evidence, options);
   if (!evidence.isCurrent()) return unknown("The bound workflow inputs changed during the scheduler check.");
   if (!run.ok) return { kind: "unknown", reason: run.reason, isCurrent: evidence.isCurrent };
-  return classifyWorkflowWake(evidence, run.due);
+  const activeWork = run.activeWork ?? (run.due.length === 1 && run.due[0]!.action === "handoff"
+    ? handoffActivity(plan, rows) : undefined);
+  return classifyWorkflowWake(evidence, run.due, activeWork);
 }
 
 /**

@@ -13,6 +13,7 @@ import { continuationStateEntry, createContinuationState, currentContinuationSta
 import { currentWorkflowOwner } from "../src/workflow.js";
 import { GOAL_DECISION_ENTRY, replayGoalDecision, type GoalDecision } from "../src/decision.js";
 import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
+import { splitParentHandoff, splitParentPlan } from "./fixtures/split-parent-1425.js";
 
 /** Stands in for resolve-issues' next-actions.mjs: prints the run's stub.json stdout and exits with its status. */
 const STUB_SCHEDULER = `#!/usr/bin/env node
@@ -747,6 +748,192 @@ test("#1372: review exhaustion takes priority over the automatic retry cap in st
   assert.equal(hold?.blocked, true);
   assert.equal(hold?.noProgressRetries, capped.noProgressRetries);
   assert.deepEqual(h.userMessages, sends);
+});
+
+for (const entry of ["release_workflow", "agent_settled"]) test(`#1425 rev212: ${entry} preserves the review graph and cancelled parent's acceptance on reload`, async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const { units, planRevision, specLocator } = splitParentPlan();
+  saveVerifiedPlan(h, units, planRevision, { specLocator });
+  h.scheduler([splitParentHandoff()]);
+  const before = { files: runFiles(h.runDir), entries: structuredClone(h.entries), sends: h.userMessages.length };
+  const candidate = await workflowWake(h.entries, owner, { reserveProbe: () => assert.fail("unexpected live check") });
+  assert.equal(candidate.kind, "human");
+  assert.deepEqual(runFiles(h.runDir), before.files);
+  assert.deepEqual(h.entries, before.entries);
+  assert.equal(h.userMessages.length, before.sends);
+
+  const assertHandoff = (text: string) => {
+    assert.match(text, /Review stopped on #1427.*4\/8 completed/);
+    assert.match(text, /#1428 depends on #1427/);
+    assert.match(text, /#1447 depends on #1427, #1428/);
+    assert.match(text, /#1429 acceptance depends on #1447/);
+    assert.match(text, /\/goal resume.*recheck acceptance for #1429/);
+  };
+  if (entry === "release_workflow") assertHandoff(h.text(await h.run(entry)));
+  else await h.handlers.get(entry)!({}, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  const saved = structuredClone(h.entries);
+  const replay = replayGoalDecision(saved)!;
+  assert.equal(replay.decision.state, "stalled");
+  assertHandoff(`${replay.decision.reason}\n${replay.decision.nextAction}`);
+  const withoutProjection = saved.filter(entry => entry.customType !== GOAL_DECISION_ENTRY);
+  const legacy = replayGoalDecision(withoutProjection)!;
+  assert.equal(legacy.legacy.pauseReason, "handback");
+  assertHandoff(`${legacy.decision.reason}\n${legacy.decision.nextAction}`);
+  assert.deepEqual(legacy.legacy.used, replay.legacy.used);
+  assert.deepEqual(h.entries, saved);
+
+  await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+  assertHandoff(h.text(await h.run("get_goal")));
+  t.mock.timers.tick(24 * 3600_000);
+  assert.equal(h.userMessages.length, before.sends);
+  assert.deepEqual(runFiles(h.runDir), before.files);
+
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.equal(h.userMessages.length, before.sends + 1);
+  assert.match(h.userMessages.at(-1)!, /#1427.*--resume/);
+  assert.equal(currentGoalSnapshot(h.ctx)?.reviewNextAction, undefined);
+  const restoredOwner = currentWorkflowOwner(h.entries)!;
+  assert.equal((await workflowWake(h.entries, restoredOwner, { reserveProbe: () => false })).milestones?.revision, 212);
+  saveVerifiedPlan(h, units.map(u => ["1427", "1428", "1447"].includes(u.id) ? { ...u, status: "succeeded" } : u), 213);
+  h.scheduler([{ action: "verify", unit: "1429", detail: "recheck split parent acceptance" }]);
+  const next = await workflowWake(h.entries, restoredOwner, { reserveProbe: () => false });
+  assert.equal(next.kind, "ready");
+  assert.match(next.reason, /verify \(unit 1429\)/);
+  assert.equal((await completionGate(h.entries, restoredOwner)).allow, false);
+});
+
+test("#1425 rev212: handoff refuses missing coverage, false graph links, live work and unverified removal", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const { units } = splitParentPlan();
+  const handoff = splitParentHandoff();
+  const parent = (changes: Unit) => units.map(u => u.id === "1429" ? { ...u, ...changes } : u);
+  const missingParent = { ...handoff, settlement: handoff.settlement.filter(row => row.unit !== "1429"), dependentUnits: ["1428", "1447"] };
+  const removedParent = { ...missingParent, settlement: [...missingParent.settlement, { unit: "1429", status: "removed" }] };
+  const removal = { id: "D1", source: "user", removedUnits: ["1429"], humanWords: "Remove #1429 rollup acceptance", changes: "Remove #1429 only" };
+  const { reason: _reason, resumeRequired: _resume, ...legacy } = handoff;
+  const before = h.userMessages.length;
+  const cases = [
+    { due: [legacy], reason: /does not verify/ },
+    { due: [missingParent], reason: /does not verify/ },
+    { due: [handoff], units: parent({ dependsOn: ["1446"], stacksOn: ["1447"] }), reason: /does not verify/ },
+    { due: [handoff], units: parent({ dependsOn: ["1447", "missing"] }), reason: /does not verify/ },
+    { due: [handoff], units: parent({ dependsOn: ["1447", "1429"] }), reason: /does not verify/ },
+    { due: [handoff], units: parent({ worker: "impl-1429" }), reason: /1429.*worker/ },
+    { due: [], busy: 1, reason: /active workers/ },
+    { due: [], waiting: [{ action: "fill-slot", unit: "1456" }], reason: /capacity/ },
+    { due: [FINISH], reason: /acceptance remains open for #1429/ },
+    { due: [handoff], units: parent({ acceptanceWait: { gate: "CI", watch: "watch-18" } }), reason: /awaiting CI on watch watch-18/ },
+    { due: [removedParent], reason: /does not verify/ },
+    { due: [removedParent], decisions: [removal, { id: "D2", supersedes: "D1" }], reason: /does not verify/ },
+  ];
+  for (const scenario of cases) {
+    saveVerifiedPlan(h, scenario.units ?? units, 212, { decisions: scenario.decisions });
+    writeFileSync(join(h.runDir, "stub.json"), JSON.stringify({ exit: scenario.due.length ? 1 : 0,
+      stdout: { due: scenario.due, busy: scenario.busy ?? 0, waiting: scenario.waiting ?? [] } }));
+    const result = await h.run("release_workflow");
+    assert.deepEqual(result.details, { released: false, goalPaused: false });
+    assert.match(h.text(result), scenario.reason);
+    assert.doesNotMatch(h.text(result), /Goal paused|retry scheduled/i);
+    assert.equal(currentWorkflowOwner(h.entries)?.name, owner.name);
+    assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  }
+  t.mock.timers.tick(24 * 3600_000);
+  assert.equal(h.userMessages.length, before);
+
+  h.scheduler([FINISH]);
+  const complete = await h.run("update_goal", { status: "complete" });
+  assert.match(h.text(complete), /acceptance remains open for #1429/);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  const schedulerPath = join(h.skillDir, "scripts", "next-actions.mjs");
+  rmSync(schedulerPath);
+  const unavailable = await h.run("release_workflow");
+  assert.deepEqual(unavailable.details, { released: false, goalPaused: false });
+  assert.match(h.text(unavailable), /ships no scheduler/);
+  writeFileSync(schedulerPath, STUB_SCHEDULER);
+
+  saveVerifiedPlan(h, units, 213, { decisions: [removal] });
+  h.scheduler([removedParent]);
+  const result = await h.run("release_workflow");
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused", h.text(result));
+  assert.match(h.text(result), /2 dependent tasks blocked.*4\/7 completed/);
+  assert.doesNotMatch(h.text(result), /#1429 acceptance|recheck acceptance/);
+});
+
+test("review handoff reconciles a delivered exclusion with a bare prerequisite in the plan repository", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const { units, specLocator } = splitParentPlan();
+  const roster = units.filter(unit => unit.id !== "1455");
+  const handoff = splitParentHandoff();
+  const qualified = "1aboveio/pi-better-harness#1455";
+  const url = "https://github.com/1aboveio/pi-better-harness/issues/1455";
+  const foreign = "1aboveio/other#1455";
+  const accepted = (issue: string) => ({ issue, acceptanceStatus: "passed", acceptanceEvidence: "Recorded acceptance for #1455" });
+  const cases = [
+    { name: "bare exclusion", item: accepted("1455"), allow: true },
+    { name: "hash-prefixed local exclusion", item: accepted("#1455"), allow: true },
+    { name: "hash-prefixed local exclusion without a repository", item: accepted("#1455"), locator: {}, allow: true },
+    { name: "qualified exclusion", item: accepted(qualified), allow: true },
+    { name: "qualified exclusion URL", item: accepted(url), allow: true },
+    { name: "repository from legacy issue URL", item: accepted(qualified),
+      locator: { specUrl: "https://github.com/1aboveio/pi-better-harness/issues/1425" }, allow: true },
+    { name: "saved ref supplies issue identity", item: { ...accepted("legacy-key"), ref: qualified }, allow: true },
+    { name: "exact foreign prerequisite", item: accepted(foreign), prerequisite: foreign, allow: true },
+    { name: "foreign repository for bare prerequisite", item: accepted(foreign), allow: false },
+    { name: "foreign issue takes precedence over a local ref", item: { ...accepted(foreign), ref: qualified }, allow: false },
+    { name: "no repository binding", item: accepted(qualified), locator: {}, allow: false },
+    { name: "unverified acceptance", item: { ...accepted(qualified), acceptanceStatus: "unverified" }, allow: false },
+    { name: "no acceptance evidence", item: { ...accepted(qualified), acceptanceEvidence: " " }, allow: false },
+    { name: "no settlement row", item: accepted(qualified), omitCoverage: true, allow: false },
+    { name: "duplicate issue identity", item: accepted(qualified), duplicate: accepted("1455"), allow: false },
+    { name: "duplicate hash-prefixed identity", item: accepted("#1455"), duplicate: accepted(qualified), allow: false },
+  ];
+  for (const { name, item, allow, locator, prerequisite, omitCoverage, duplicate } of cases) {
+    await t.test(name, async () => {
+      const excluded = duplicate ? [item, duplicate] : [item];
+      const planUnits = prerequisite ? roster.map(unit => unit.id === "1428" ? { ...unit, dependsOn: ["1426", "1427", prerequisite] } : unit) : roster;
+      saveVerifiedPlan(h, planUnits, 212, { ...(locator ?? { specLocator }), excluded });
+      const settlement = handoff.settlement.filter(row => row.unit !== "1455");
+      if (!omitCoverage) settlement.push(...excluded.map(row => ({ unit: row.issue, status: "delivered", evidence: row.acceptanceEvidence })));
+      h.scheduler([{ ...handoff, settlement }]);
+      const gate = await pauseGate(h.entries, owner);
+      const wake = await workflowWake(h.entries, owner, { reserveProbe: () => assert.fail("unexpected live check") });
+      assert.deepEqual({ release: gate.allow, wake: wake.kind }, { release: allow, wake: allow ? "human" : "unknown" });
+      if (allow) assert.match(wake.reason, /#1429 acceptance depends on #1447/);
+    });
+  }
+});
+
+test("#1425 rev212: the scheduler's independent action stays eligible through a refused release", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  saveVerifiedPlan(h, [...splitParentPlan().units, { id: "1456", status: "pending" }], 212);
+  h.scheduler([{ action: "fill-slot", unit: "1456", detail: "start independent work" }]);
+  const result = await h.run("release_workflow");
+  assert.deepEqual(result.details, { released: false, goalPaused: false });
+  assert.match(h.text(result), /1456.*fill-slot/);
+  const before = h.userMessages.length;
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  const sent = new Promise<void>(resolve => h.events.on("test:sent", () => resolve()));
+  t.mock.timers.tick(60_000);
+  await sent;
+  assert.equal(h.userMessages.length, before + 1);
+  assert.match(h.userMessages.at(-1)!, /fill-slot \(unit 1456\)/);
+
+  const saved = structuredClone(h.entries);
+  const projected = replayGoalDecision(saved)!;
+  const rollback = replayGoalDecision(saved.filter(entry => entry.customType !== GOAL_DECISION_ENTRY))!;
+  assert.equal(projected.legacy.used.length, 1);
+  assert.deepEqual(rollback.legacy.used, projected.legacy.used);
+  assert.deepEqual(h.entries, saved);
+  assert.equal(h.userMessages.length, before + 1);
 });
 
 test("#1372: /goal resume on the old active hold rechecks and reenters once", { timeout: 5000 }, async t => {

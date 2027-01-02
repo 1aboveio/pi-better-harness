@@ -37,6 +37,13 @@ recorded evidence. A refused workflow handoff keeps the coordinator bound and
 shows what to check before trying again. Recap retains the decision that applied
 when that transcript entry was created.
 
+An issue scheduler can hand back a stopped review when its settlement verifies
+the remaining obligations. A split parent can still owe acceptance after its
+implementation is cancelled. The handoff shows the blocked dependencies and
+keeps the parent in scope until the scheduler can recheck it or records an
+explicit user removal. If the scheduler lacks the structured review hold or
+still reports a worker or wait, release leaves the Goal bound and explains why.
+
 `replayGoalDecision` in `src/decision.ts` accepts one saved branch and returns its
 decision alongside the legacy lifecycle and continuation record. The workflow
 gate tests replay saved examples without attaching a session or invoking the
