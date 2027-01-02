@@ -180,7 +180,11 @@ export function registerFixtureTools(pi: ExtensionAPI) {
       const deadline = Date.now() + 20_000;
       while (!existsSync(release) && (holdOnAbort || !signal?.aborted) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
       writeFileSync(join(gateDir(), `${params.name}.finished`), String(Date.now()));
-      return { content: [{ type: "text", text: `gate:${params.name}` }], details: {} };
+      const usage = process.env.PI_FAKE_GATE_USAGE === "1" ? {
+        input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      } : undefined;
+      return { content: [{ type: "text", text: `gate:${params.name}` }], details: {}, ...(usage && { usage }) };
     },
   });
 

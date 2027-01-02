@@ -609,6 +609,9 @@ jobs:
             const parent = pathToFileURL(resolve(path));
             for (const name of Object.keys({ ...manifest.peerDependencies, ...manifest.devDependencies })) {
               if (!name.startsWith("@earendil-works/pi-")) continue;
+              // Durable is an independently versioned optional executor, tested in the server job.
+              if (name === "@earendil-works/pi-durable" && manifest.peerDependenciesMeta?.[name]?.optional &&
+                  !manifest.devDependencies?.[name]) continue;
               const entry = import.meta.resolve(name, parent.href);
               const { version } = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8"));
               assert.equal(version, process.env.PI_SDK_VERSION, `${path} resolved the wrong ${name}`);

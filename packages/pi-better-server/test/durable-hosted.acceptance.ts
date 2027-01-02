@@ -86,6 +86,77 @@ test("an empty reopen restores the model route without adding a model change to 
   assert.deepEqual(observed, [["thinking_level_change"], ["thinking_level_change"]]);
 });
 
+test("a prompt in preflight protects the idle follow-up from stale cancellation", { timeout: 25_000 }, async t => {
+  const env = makeEnv();
+  const { client } = await boot(t, env);
+  const sessionId = await create(client, env);
+  const state = async () => (await client.call({ type: "get_state", sessionId })).data;
+  const expectedRunId = (await state()).runId;
+  await client.call({ type: "follow_up", sessionId, message: "waiting" });
+  const held = gate(env, "diagnostic");
+  const prompt = client.call({ type: "prompt", sessionId, message: "hold diagnostic" });
+  try {
+    await waitFor("input hook", held.started);
+    for (const action of ["dequeue", "abort", "abort_and_dequeue"] as const) {
+      const request = { type: "cancel_run" as const, sessionId, expectedRunId, action };
+      const direct = await client.request(request);
+      assert.equal(direct.success, false);
+      assert.match(direct.error!, /Remote run changed/);
+      const receipt = await client.call({ ...request, operationId: action });
+      assert.equal(receipt.data.status, "rejected");
+      assert.equal((await state()).pendingMessageCount, 1);
+    }
+  } finally {
+    held.release();
+    await prompt;
+  }
+  const retrieved = await client.call({ type: "cancel_run", sessionId, action: "dequeue", expectedRunId: (await state()).runId });
+  assert.deepEqual(retrieved.data.followUp, ["waiting"]);
+});
+
+test("Durable retains usage returned directly by a tool without a result hook", { timeout: 25_000 }, async t => {
+  const env = makeEnv();
+  env.vars.PI_FAKE_GATE_USAGE = "1";
+  const { client } = await boot(t, env);
+  const sessionId = await create(client, env);
+  gate(env, "review").release();
+  await client.call({ type: "prompt", sessionId, message: "tool review" });
+  const result = await waitFor("tool return", async () => (await client.call({ type: "get_messages", sessionId })).data.messages
+    .find((message: { role: string }) => message.role === "toolResult"));
+  assert.equal(result.usage.totalTokens, 3);
+});
+
+test("blocked user and tool images stay out of provider requests and tool usage survives reopen", { timeout: 35_000 }, async t => {
+  for (const executor of ["native", "pi-durable"] as const) {
+    const env = makeEnv();
+    env.vars.PI_FAKE_GATE_USAGE = "1";
+    writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ defaultProvider: "fake", defaultModel: "fake-1", images: { blockImages: true } }));
+    writeFileSync(join(env.agentDir, "extensions", "usage.ts"), `export default pi => pi.on('tool_result', event => ({
+      content: [...event.content, { type: 'image', mimeType: 'image/png', data: 'dG9vbA==' }],
+      usage: event.usage?.totalTokens === 3 ? { ...event.usage, input: 7, totalTokens: 8 } : undefined
+    }));`);
+    const first = await boot(t, env);
+    const { client } = first;
+    const { sessionId } = await client.call({ type: "create_session", executor, cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+    const result = async (connection: DaemonClient) => (await connection.call({ type: "get_messages", sessionId: sessionId! })).data.messages
+      .find((message: { role: string }) => message.role === "toolResult");
+    const idle = async () => !(await client.call({ type: "get_state", sessionId: sessionId! })).data.isStreaming;
+    await client.call({ type: "prompt", sessionId: sessionId!, message: "image", images: [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }] });
+    await waitFor("image turn", async () => llmCalls(env).length === 1 && await idle());
+    gate(env, "review").release();
+    await client.call({ type: "prompt", sessionId: sessionId!, message: "tool review" });
+    await waitFor("provider continuation", async () => llmCalls(env).length === 3 && await idle());
+    const requests = readFileSync(env.logFile + ".requests", "utf8");
+    assert.match(requests, /gate:review/);
+    assert.doesNotMatch(requests, /aGVsbG8=|dG9vbA==/);
+    assert.equal((await result(client)).usage.totalTokens, 8);
+    await first.kill();
+    const second = await boot(t, env);
+    await second.client.call({ type: "open_session", sessionId: sessionId! });
+    assert.equal((await result(second.client)).usage.totalTokens, 8);
+  }
+});
+
 test("Durable live cancellation commits the late tool return and original auth failure", { timeout: 25_000 }, async t => {
   const env = durableEnv();
   env.vars.PI_FAKE_HOLD_GATE_ON_ABORT = "before-commit";

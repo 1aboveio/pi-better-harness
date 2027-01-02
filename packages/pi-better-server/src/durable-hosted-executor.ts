@@ -346,8 +346,10 @@ export class DurableHostedExecutor implements HostedExecutor {
       if (model !== this.model) throw unavailable("request model differs from the bound model");
       const runner = session.extensionRunner;
       const transformed = runner.hasHandlers("context") || runner.hasHandlers("context_with_system");
-      const messages = transformed ? await this.policy(["context", "context_with_system"], async () =>
-        session.agent.convertToLlm(await runner.emitContext([...request.messages]))) : request.messages;
+      const context = transformed ? await this.policy(["context", "context_with_system"], () =>
+        runner.emitContext([...request.messages])) : request.messages;
+      // Pi applies the host image policy during conversion even without context hooks.
+      const messages = await session.agent.convertToLlm(context);
       this.assertEffect(run, options?.signal);
       const runtime = session.modelRuntime;
       const provider = runtime.getProvider(model.provider);
@@ -464,10 +466,12 @@ export class DurableHostedExecutor implements HostedExecutor {
     this.assertEffect(run, sdkSignal);
     const after = session.extensionRunner.hasHandlers("tool_result")
       ? await this.policy(["tool_result"], () => session.extensionRunner.emitToolResult({ type: "tool_result", toolName: tool.name,
-        toolCallId: callId, input: args, content: result.content, details: result.details, isError: result.isError ?? false }))
+        toolCallId: callId, input: args, content: result.content, details: result.details, usage: result.usage, isError: result.isError ?? false }))
       : undefined;
     this.assertEffect(run, sdkSignal);
-    return { output: after?.content ?? result.content, details: after?.details ?? result.details, isError: after?.isError ?? result.isError ?? false };
+    const usage = after?.usage ?? result.usage;
+    return { output: after?.content ?? result.content, details: after?.details ?? result.details,
+      ...(usage && { usage }), isError: after?.isError ?? result.isError ?? false };
   }
 
   private addEntry(entry: Entry, publish: boolean): void {
@@ -538,7 +542,7 @@ export class DurableHostedExecutor implements HostedExecutor {
         }
       }
       if (message.role === "toolResult") this.hooks?.publish({ type: "tool_execution_end", toolCallId: message.toolCallId,
-        toolName: message.toolName, result: { content: message.content, details: message.details }, isError: message.isError,
+        toolName: message.toolName, result: { content: message.content, details: message.details, ...(message.usage && { usage: message.usage }) }, isError: message.isError,
         ...(original.role === "toolResult" && "durationMs" in original && typeof original.durationMs === "number" && { durationMs: original.durationMs }) });
       this.hooks?.publish({ type: "message_end", message });
       this.hooks?.publish({ type: "entry_appended", entry: row });
@@ -636,7 +640,7 @@ export class DurableHostedExecutor implements HostedExecutor {
   }
   matchesRunTarget(expected: string) { return this.target === expected && (this.isStreaming || !this.turnActive); }
   matchesCancellationTarget(action: CancellationAction, expected: string) {
-    return (action === "abort" || action === "dequeue" || action === "abort_and_dequeue") && this.target === expected && !this.cancelling;
+    return (action === "abort" || action === "dequeue" || action === "abort_and_dequeue") && this.matchesRunTarget(expected) && !this.cancelling;
   }
 
   private async stageExtensionInput(content: Parameters<AgentSession["sendUserMessage"]>[0], options?: Parameters<AgentSession["sendUserMessage"]>[1]) {
