@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - In Goal, set `PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS` to allow longer runs without raising the no-progress retry limit. Thanks to [@mousse121](https://github.com/mousse121) for proposing this improvement and sharing real-world usage data in [#1422](https://github.com/1aboveio/pi-better-harness/issues/1422).
 - Session recap suggestions appear in the empty editor again. In fullscreen mode, click **[ Send ]** beside the suggestion, or press Tab to edit it before pressing Enter.
+- The npm README and Pi package page now show a looping walkthrough of a PR review, a failing test and two reviewers working in parallel. Open the [interactive demo](https://1aboveio.github.io/pi-better-harness/demo/) to try each scenario.
 
 ## [pi-better-harness@0.87.2] - 2027-01-01
 
