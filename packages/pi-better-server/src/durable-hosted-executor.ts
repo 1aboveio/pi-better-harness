@@ -28,7 +28,7 @@ type SystemMessage = Extract<Message, { role: "system" }>;
 type InboxItem = { id: number; mode: "steer" | "followUp"; content: Extract<Message, { role: "user" }>["content"]; entry?: { data?: Entry["data"] } };
 type Inbox = { items: InboxItem[] };
 type Live = { run?: { taskId: number; first?: number }; runFailure?: { reason: string; detail?: string } };
-type ActiveRun = NonNullable<Live["run"]> & { effects: AbortController };
+type ActiveRun = NonNullable<Live["run"]> & { effects: AbortController; messageOffset: number; assistantStarted: boolean };
 type RequestEdit = { omit: true } | { append: AssistantMessage[] };
 type Binding = { sessionId: string; cwd: string; writerEpoch: number; provider: string; modelId: string;
   thinkingLevel: AgentSession["thinkingLevel"]; toolset: string; promptSections?: Record<string, string>; declarations?: string; modelSelectedAt?: number };
@@ -344,6 +344,7 @@ export class DurableHostedExecutor implements HostedExecutor {
     const output = createAssistantMessageEventStream();
     const session = this.options.session;
     const run = this.active;
+    const taskId = run?.taskId;
     const signal = this.effectSignal(run, options?.signal);
     const execute = async () => {
       this.assertEffect(run, options?.signal);
@@ -392,9 +393,13 @@ export class DurableHostedExecutor implements HostedExecutor {
             if (this.awaitingEvidence.delete(entry)) this.evidence?.record(messageId, "modelRequest", { status: "confirmed", requestId, messageIndex });
           }
         }
-        if (event.type === "start") this.hooks?.publish({ type: "message_start", message: event.partial });
-        else if (event.type !== "done" && event.type !== "error") {
-          this.hooks?.publish({ type: "message_update", message: event.partial, assistantMessageEvent: event });
+        if (run && this.active === run && run.taskId === taskId && !this.hooks?.isClosed()) {
+          if (event.type === "start" && !run.assistantStarted) {
+            run.assistantStarted = true;
+            this.hooks?.publish({ type: "message_start", message: event.partial });
+          } else if (run.assistantStarted && event.type !== "start" && event.type !== "done" && event.type !== "error") {
+            this.hooks?.publish({ type: "message_update", message: event.partial, assistantMessageEvent: event });
+          }
         }
         output.push(event);
       }
@@ -560,6 +565,8 @@ export class DurableHostedExecutor implements HostedExecutor {
       if (message.role === "toolResult") this.hooks?.publish({ type: "tool_execution_end", toolCallId: message.toolCallId,
         toolName: message.toolName, result: { content: message.content, details: message.details, ...(message.usage && { usage: message.usage }), ...toolFields }, isError: message.isError,
         ...(original.role === "toolResult" && "durationMs" in original && typeof original.durationMs === "number" && { durationMs: original.durationMs }) });
+      if (message.role === "assistant" && this.active?.assistantStarted) this.active.assistantStarted = false;
+      else this.hooks?.publish({ type: "message_start", message });
       this.hooks?.publish({ type: "message_end", message });
       this.hooks?.publish({ type: "entry_appended", entry: row });
     }
@@ -570,7 +577,9 @@ export class DurableHostedExecutor implements HostedExecutor {
     const inbox = changes.find(change => change.type === "document" && change.kind === "change" && change.record.kind === "pi.inbox");
     // Join only completed tasks to their own committed entries, independent of publication order or reused call IDs.
     const toolEvents = new Map<number, ToolEventFields>();
+    const entries: Entry[] = [];
     for (const change of changes) {
+      if (change.type === "entry") entries.push(change.value);
       if (change.type === "task" && change.value.kind === "pi.tool" && change.value.state.status === "terminal") {
         const fields = this.pendingToolEvents.get(change.value.id);
         this.pendingToolEvents.delete(change.value.id);
@@ -582,31 +591,43 @@ export class DurableHostedExecutor implements HostedExecutor {
       if (change.type !== "submission" || !change.value.requestId || !this.lateErrors.has(change.value.requestId)) continue;
       if (change.value.status === "queued") this.evidence?.queued(change.value.requestId);
     }
-    let settled = false;
-    let cancelled = false;
-    if (live?.type === "document") {
-      const next = live.value as Live;
-      // A post-tool continuation takes a new SDK task ID while retaining the run's first entry.
-      if (this.active && (!next.run || (next.run.taskId !== this.active.taskId &&
-          (this.active.first === undefined || next.run.first !== this.active.first)))) {
-        cancelled = this.active.effects.signal.aborted;
-        this.target = randomUUID();
-        this.active = undefined;
-        this.awaitingEvidence.clear();
-        this.hooks?.publish({ type: "agent_end", messages: [] });
-        settled = next.run === undefined;
+    const next = live?.type === "document" ? (live.value as Live).run : this.active;
+    const active = this.active;
+    // A post-tool continuation takes a new SDK task ID while retaining the run's first entry.
+    const ending = active && (!next || (next.taskId !== active.taskId &&
+      (active.first === undefined || next.first !== active.first))) ? active : undefined;
+    const cancelled = ending?.effects.signal.aborted ?? false;
+    const settled = ending !== undefined && next === undefined;
+    const start = (run: NonNullable<Live["run"]>) => {
+      this.target = randomUUID();
+      this.active = { ...run, effects: new AbortController(), messageOffset: this.transcript.messages.length, assistantStarted: false };
+      this.hooks?.publish({ type: "agent_start", runId: this.target });
+    };
+    const end = (run: ActiveRun) => {
+      this.target = randomUUID();
+      this.active = undefined;
+      this.awaitingEvidence.clear();
+      this.hooks?.publish({ type: "agent_end", messages: this.transcript.messages.slice(run.messageOffset), willRetry: false });
+    };
+    if (next && !active) start(next);
+    else if (next && active && !ending) {
+      active.taskId = next.taskId;
+      active.first = next.first;
+    }
+    // Publication order is unspecified; entry IDs are allocated in append order.
+    for (const entry of entries.sort((a, b) => a.id - b.id)) {
+      // A final commit may place queued input for the successor after the ending run's last entry.
+      if (ending && this.active === ending && next?.first !== undefined && entry.id >= next.first) {
+        end(ending);
+        start(next);
       }
-      if (next.run && !this.active) {
-        this.target = randomUUID();
-        this.active = { ...next.run, effects: new AbortController() };
-        this.hooks?.publish({ type: "agent_start", runId: this.target });
-      } else if (next.run && this.active) {
-        this.active.taskId = next.run.taskId;
-        this.active.first = next.run.first;
-      }
+      this.addEntry(entry, true, toolEvents.get(entry.id));
+    }
+    if (ending && this.active === ending) {
+      end(ending);
+      if (next) start(next);
     }
     for (const change of changes) {
-      if (change.type === "entry") this.addEntry(change.value, true, toolEvents.get(change.value.id));
       if (change.type === "submission" && change.value.requestId && ["done", "unanswered"].includes(change.value.status)) {
         const callback = this.lateErrors.get(change.value.requestId);
         const result = change.value as Submission & { reason?: string; detail?: string };
