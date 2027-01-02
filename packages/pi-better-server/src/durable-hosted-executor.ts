@@ -3,25 +3,30 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createAssistantMessageEventStream, normalizeContext, type AssistantMessage, type Context, type Message } from "@earendil-works/pi-ai";
-import { VERSION, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
+import { VERSION, type AgentSession, type BuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
 import type { CancellationAction, ExecutionCancellation, ExecutionEvidence, ExecutionHooks, ExecutionInput, ExecutionInputOptions, ExecutionTranscript, HostedExecutor } from "./hosted-executor.ts";
 import { loadDurableSdk } from "./hosted-executor-selection.ts";
 import { assertHostedAdmission, hostedPersistenceSafe } from "./maintenance.ts";
 import type { RetrievedQueue } from "./protocol.ts";
 
 const inputEntry = "harness.hosted-input";
+const thinkingEntry = "harness.thinking-level";
+const modelEntry = "harness.model";
 const supportedHooks = new Set(["input", "context", "context_with_system", "tool_call", "tool_result", "agent_settled"]);
 const unavailable = (capability: string) => new Error(`Pi Durable executor unavailable: ${capability}`);
 
 // The optional peer is absent in native builds. Keep this structural surface scoped to SDK 1.12.0.
 type Scope = object;
 type Doc<T> = object & { readonly valueType?: T };
-type Entry = { id: number; kind: string; model?: readonly Message[]; data?: { messageId?: string } };
+type EntryData = { messageId?: string; timestamp?: number };
+type Entry = { id: number; kind: string; model?: readonly Message[]; data?: EntryData };
+type SystemMessage = Extract<Message, { role: "system" }>;
 type InboxItem = { id: number; mode: "steer" | "followUp"; content: Extract<Message, { role: "user" }>["content"]; entry?: { data?: Entry["data"] } };
 type Inbox = { items: InboxItem[] };
 type Live = { run?: { taskId: number; first?: number }; runFailure?: { reason: string; detail?: string } };
 type Binding = { sessionId: string; cwd: string; writerEpoch: number; provider: string; modelId: string;
-  thinkingLevel: AgentSession["thinkingLevel"]; toolset: string };
+  thinkingLevel: AgentSession["thinkingLevel"]; toolset: string; promptSections?: Record<string, string>; declarations?: string };
 type Submission = { id: number; type: string; status: string; requestId?: string };
 type Change = { type: "entry"; value: Entry } | { type: "submission"; value: Submission }
   | { type: "document"; kind: "change"; record: { kind: string }; value: unknown };
@@ -31,6 +36,7 @@ type RequestMatch = { entry: number; messageId: string; messageIndex: number };
 type InputHookScope = { open: boolean; message?: { text: string; kind: "steer" | "follow_up" } };
 interface Tx {
   doc<T>(doc: Doc<T>, conversation?: number): Promise<T>;
+  appendEntry(conversationId: number, entry: Omit<Entry, "id">): Promise<Entry>;
   createSubmission(draft: { conversationId: number; type: "input"; status: "queued"; requestId: string }): Promise<Submission>;
   settleSubmission(id: number, settlement: { status: "unanswered"; reason: "aborted" }): void;
 }
@@ -42,7 +48,7 @@ interface DurableRoot {
   waitForIdle(scope: Scope): Promise<void>;
 }
 interface DurableHarness {
-  root(scope: Scope, init?: { agent: { model: { provider: string; modelId: string }; cwd: string; instructions: string; thinkingLevel: string } }): Promise<DurableRoot>;
+  root(scope: Scope, init?: { agent: { model: { provider: string; modelId: string }; cwd: string; thinkingLevel: string } }): Promise<DurableRoot>;
   snapshot<T>(doc: Doc<T>, scope: Scope): Promise<Readonly<T> | undefined>;
   snapshot<T>(doc: Doc<T>, conversationId: number, scope: Scope): Promise<Readonly<T> | undefined>;
   inspect(scope: Scope): Promise<{ scheduling: string; tasks: readonly { record: { id: number; kind: string; owner?: number; conversationId: number } }[]; submissions: readonly Submission[] }>;
@@ -81,6 +87,24 @@ function assertSupportedSession(session: AgentSession) {
 function appendContents(queue: RetrievedQueue, item: InboxItem) {
   const text = typeof item.content === "string" ? item.content : item.content.find(part => part.type === "text")?.text ?? "";
   queue[item.mode === "steer" ? "steering" : "followUp"].push(text);
+}
+
+function nativePromptSections(session: AgentSession): Record<string, string> {
+  // Pi 1.0.0's preparation applies the same loadout and section builder as a native prompt.
+  const host = session as unknown as { _preparePromptAndToolLoadout?: (options: BuildSystemPromptOptions, messages: []) => SystemMessage | undefined };
+  const ctx = session.extensionRunner.createCommandContext();
+  if (typeof host._preparePromptAndToolLoadout !== "function" || typeof ctx.getSystemPromptOptions !== "function") {
+    throw unavailable("native structured prompt preparation is unavailable");
+  }
+  const sections = host._preparePromptAndToolLoadout(structuredClone(ctx.getSystemPromptOptions()), [])?.sections;
+  if (!sections || Object.values(sections).some(value => typeof value !== "string")) throw unavailable("native prompt sections are unavailable");
+  return sections as Record<string, string>;
+}
+
+function hostedModelMessage(message: Message): Message {
+  if (message.role !== "toolResult" || !("durationMs" in message)) return message;
+  const { durationMs: _duration, ...result } = message;
+  return result;
 }
 
 /** Durable owns tasks, admission, queue placement and model history. Pi supplies guarded I/O capabilities. */
@@ -143,20 +167,15 @@ export class DurableHostedExecutor implements HostedExecutor {
     }
     if (existsSync(checkpoint) ? creating || !lstatSync(checkpoint).isFile() : !creating) throw unavailable("original checkpoint is unavailable");
     const { sdk, openStorage, context } = await loadDurableSdk();
+    const promptSections = creating ? nativePromptSections(session) : undefined;
+    const declarations = session.agent.state.tools.map(toToolDeclaration);
     const toolset = JSON.stringify(session.agent.state.tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
-    const binding = { sessionId: session.sessionId, cwd: session.sessionManager.getCwd(), writerEpoch: epoch,
+    const binding: Binding = { sessionId: session.sessionId, cwd: session.sessionManager.getCwd(), writerEpoch: epoch,
       provider: model.provider, modelId: model.id, thinkingLevel: options.thinkingLevel ?? session.thinkingLevel, toolset };
     const executor = new DurableHostedExecutor(options, context, binding, model, sdk.LiveDoc, sdk.InboxDoc);
     executor.assertWriter();
     mkdirSync(dirname(checkpoint), { mode: 0o700, recursive: true });
     const registry = sdk.createRegistry();
-    registry.install(sdk.defineExtension({ name: "harness-hosted", hooks: [sdk.hook(sdk.GenerationTask, {
-      beforeRequest: executor.linkRequest.bind(executor),
-    })], tools: [...executor.tools.values()].map(tool => sdk.defineTool({
-      name: tool.name, description: tool.description, parameters: tool.parameters, callers: ["model"],
-      // Omit replay-safe. A tool's external effects may have happened before its result committed.
-      execute: (args: Record<string, unknown>, api: { callId: string }, scope: { abortSignal?: AbortSignal }) => executor.executeTool(tool, args, api.callId, scope.abortSignal),
-    })) }));
     const bindingDoc: Doc<Partial<Binding>> = sdk.defineDoc({ kind: "harness.hosted-binding", version: 1, scope: "session", initial: () => ({}) });
     const harness: DurableHarness = await sdk.Harness.open(await openStorage(checkpoint), {
       registry,
@@ -176,13 +195,38 @@ export class DurableHostedExecutor implements HostedExecutor {
         throw unavailable("checkpoint identity, writer, model or toolset does not match the session");
       }
       if (!creating && stored?.thinkingLevel === undefined) throw unavailable("checkpoint thinking level is missing");
+      const persistedSections = stored?.promptSections ?? promptSections;
+      const serializedDeclarations = JSON.stringify(declarations);
+      if (persistedSections) {
+        if (!creating && stored?.declarations !== serializedDeclarations) throw unavailable("checkpoint tool declarations do not match the session");
+        binding.promptSections = persistedSections;
+        binding.declarations = serializedDeclarations;
+      }
+      registry.install(sdk.defineExtension({ name: "harness-hosted", hooks: [sdk.hook(sdk.GenerationTask, {
+        beforeRequest: executor.linkRequest.bind(executor),
+      })], sections: Object.entries(persistedSections ?? {}).map(([key, text]) => ({ key, tag: false, render: () => text })),
+      tools: [...executor.tools.values()].map(tool => sdk.defineTool({
+        name: tool.name, description: tool.description, parameters: tool.parameters, callers: ["model"],
+        ...(persistedSections && tool.constrainedSampling !== undefined && { constrainedSampling: tool.constrainedSampling }),
+        // Omit replay-safe. A tool's external effects may have happened before its result committed.
+        execute: (args: Record<string, unknown>, api: { callId: string }, scope: { abortSignal?: AbortSignal }) => executor.executeTool(tool, args, api.callId, scope.abortSignal),
+      })) }));
       binding.thinkingLevel = stored?.thinkingLevel ?? binding.thinkingLevel;
       session.agent.state.model = model;
       session.agent.state.thinkingLevel = binding.thinkingLevel;
       const root = await harness.root(context, creating ? { agent: { model: { provider: model.provider, modelId: model.id },
-        cwd: binding.cwd, instructions: session.systemPrompt, thinkingLevel: binding.thinkingLevel } } : undefined);
+        cwd: binding.cwd, thinkingLevel: binding.thinkingLevel } } : undefined);
       executor.root = root;
-      if (creating) await root.commit(async tx => { executor.assertWriter(); Object.assign(await tx.doc(bindingDoc), binding); }, context);
+      if (creating) await root.commit(async tx => {
+        executor.assertWriter();
+        Object.assign(await tx.doc(bindingDoc), binding);
+        const timestamp = Date.now();
+        await tx.appendEntry(root.id, { kind: thinkingEntry, data: { timestamp } });
+        await tx.appendEntry(root.id, { kind: modelEntry, data: { timestamp } });
+        await tx.appendEntry(root.id, { kind: "pi.system", model: [{ role: "system", content: "", sections: promptSections, timestamp,
+          ...(declarations.length && { toolsAdded: declarations }) }] });
+        executor.assertWriter();
+      }, context);
       // Inspection and exact marking leave scheduling paused. Never call submit(), wait(), or conversation abort here.
       const live = await harness.snapshot(executor.liveDoc, root.id, context);
       executor.recoveredActive = live?.run !== undefined;
@@ -286,7 +330,7 @@ export class DurableHostedExecutor implements HostedExecutor {
       const { transformHeaders, headers, apiKey, env, onPayload, ...settings } = options ?? {};
       if (transformHeaders || headers || apiKey || env) throw unavailable("provider credential overrides require a supported bridge");
       const effectiveModel = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
-      const transcript = normalizeContext({ ...request, messages: [...messages] });
+      const transcript = normalizeContext({ ...request, messages: messages.map(hostedModelMessage) });
       const observed: RequestMatch[] = [];
       if (!transformed && this.awaitingEvidence.size) {
         for (let messageIndex = transcript.messages.length - 1; messageIndex >= 0 && observed.length < this.awaitingEvidence.size; messageIndex--) {
@@ -361,8 +405,19 @@ export class DurableHostedExecutor implements HostedExecutor {
   }
 
   private addEntry(entry: Entry, publish: boolean): void {
-    for (const message of entry.model ?? []) {
-      if (message.role === "system") continue;
+    const manager = this.options.session.sessionManager;
+    if (entry.kind === thinkingEntry || entry.kind === modelEntry) {
+      const id = String(entry.id);
+      const fields = { id, parentId: this.transcript.leafId, timestamp: new Date(entry.data?.timestamp ?? 0).toISOString() };
+      const row = entry.kind === thinkingEntry
+        ? { type: "thinking_level_change" as const, ...fields, thinkingLevel: this.binding.thinkingLevel }
+        : { type: "model_change" as const, ...fields, provider: this.binding.provider, modelId: this.binding.modelId };
+      this.transcript.entries.push(row);
+      this.transcript.leafId = id;
+      return;
+    }
+    for (const original of entry.model ?? []) {
+      const message = hostedModelMessage(original);
       const id = String(entry.id);
       const row = { type: "message" as const, id, parentId: this.transcript.leafId,
         timestamp: new Date(message.timestamp ?? 0).toISOString(), message };
@@ -370,7 +425,7 @@ export class DurableHostedExecutor implements HostedExecutor {
       this.transcript.entries.push(row);
       this.transcript.leafId = id;
       // Pi's supported hooks can read session history. Their manager is in-memory and is not the checkpoint writer.
-      this.options.session.sessionManager.appendMessage(message);
+      manager.appendMessage(message);
       if (!publish) continue;
       if (entry.kind === inputEntry && entry.data?.messageId) {
         this.evidence?.record(entry.data.messageId, "history", { status: "confirmed", entryId: id });
@@ -379,7 +434,8 @@ export class DurableHostedExecutor implements HostedExecutor {
         }
       }
       if (message.role === "toolResult") this.hooks?.publish({ type: "tool_execution_end", toolCallId: message.toolCallId,
-        toolName: message.toolName, result: { content: message.content, details: message.details }, isError: message.isError });
+        toolName: message.toolName, result: { content: message.content, details: message.details }, isError: message.isError,
+        ...(original.role === "toolResult" && "durationMs" in original && typeof original.durationMs === "number" && { durationMs: original.durationMs }) });
       this.hooks?.publish({ type: "message_end", message });
       this.hooks?.publish({ type: "entry_appended", entry: row });
     }
@@ -502,9 +558,9 @@ export class DurableHostedExecutor implements HostedExecutor {
     try {
       if (messageId) this.evidence?.record(messageId, "handedToPi", { status: "confirmed", at: new Date().toISOString() });
       if (message.startsWith("/")) {
-        const command = message.split(/\s+/, 1)[0]!;
+        const command = message.split(" ", 1)[0]!;
         if (this.isStreaming && runner.getRegisteredCommands().some(item => `/${item.invocationName}` === command)) {
-          throw new Error(`Extension command ${command} cannot be queued`);
+          throw new Error(`Extension command "${command}" cannot be queued. Use prompt() or execute the command when not streaming.`);
         }
         throw unavailable("slash commands require a supported bridge");
       }

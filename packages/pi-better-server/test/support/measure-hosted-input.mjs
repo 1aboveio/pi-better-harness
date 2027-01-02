@@ -148,7 +148,7 @@ const close = listener => new Promise((done, fail) => {
 });
 const text = content => typeof content === 'string' ? content : content?.filter(part => part.type === 'text').map(part => part.text).join('');
 const fixtureText = ' The small ship went to the island. Then the team ran the tests and read the logs.\n';
-const messages = [fixtureText.repeat(goalWorkload ? 410 : 500), 'Hosted fixture ordinary steer.', 'Hosted fixture prompt after restart.'];
+const messages = [fixtureText.repeat(goalWorkload ? 410 : durableWorkload ? 460 : 500), 'Hosted fixture ordinary steer.', 'Hosted fixture prompt after restart.'];
 
 async function run() {
   mkdirSync(agent);

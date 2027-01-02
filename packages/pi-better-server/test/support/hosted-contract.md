@@ -60,3 +60,23 @@ The Server suites retain separate native work-count, authorization,
 storage-failure and TUI checks. Evidence from this suite covers hosted outcomes.
 The prefix measurement, integrated A calibration and installed qualification
 have their own runs.
+
+For an explicit Durable comparison, use the same checkout, installed Pi SDK,
+optional SDK `NODE_PATH`, and retained workspace base for both lanes. For
+the Durable lane export `PI_HOSTED_CONTRACT_LAUNCHER` to the absolute path of
+`launch-durable-contract.mjs` in this directory and append
+`--import=$PI_HOSTED_CONTRACT_LAUNCHER` to `NODE_OPTIONS`. The import also
+selects Durable inside the child-process cases. Leave both launcher settings
+out of the native lane. With a long private `PI_SERVER_TEST_BASE`, preload
+`private-unix-socket-path.mjs` in both lanes so Unix socket addresses fit.
+The preload addresses the same socket within each private test directory.
+It is for local test processes with a fixed working directory.
+
+Run `test/durable-hosted.acceptance.ts` explicitly with `node --test` and the
+optional SDK on `NODE_PATH`. Its suffix falls outside the ordinary `.test.ts`
+selector. For the real offline Durable cache workload, run
+`measure-hosted-input.mjs LLAMA_SERVER STORIES260K_GGUF 1 durable` with `tsx`
+and the same optional SDK. Set `PI_HOSTED_KV_REQUESTS` to a fresh private file.
+When using the Unix socket preload, set `PI_HOSTED_KV_SOCKET_PRELOAD` to its
+absolute path so the measurement daemons also receive it. The `no-cache` and
+`prefix-drift` modes remain negative controls for the real inference run.
