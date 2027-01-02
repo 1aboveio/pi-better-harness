@@ -1,7 +1,9 @@
-import { globSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { DefaultPackageManager } from "@earendil-works/pi-coding-agent";
+import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import ts from "typescript";
 
 // These two source registrations resolve to generated files in the packed UI.
@@ -49,16 +51,104 @@ function checkExtensionSource(root, target, label, optional) {
   return canonical;
 }
 
-function discoverExtensions(root, manager, path, manifest, declaredSources) {
-  // An object-valued pi manifest disables directory conventions, including
-  // when extensions is omitted or explicitly empty.
-  const explicit = manifest.pi && typeof manifest.pi === "object" && !Array.isArray(manifest.pi);
-  const extensions = manifest.pi?.extensions;
+function collectProjectExtensions(root) {
+  const base = join(root, ".pi");
+  const config = checkedPath(root, join(base, "settings.json"), ".pi/settings.json", { optional: true });
+  const settings = config ? JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, "")) : {};
+  const manager = new DefaultPackageManager({ cwd: root, agentDir: root, settingsManager: SettingsManager.inMemory() });
+  const entries = new Map();
+  const metadata = { scope: "project", origin: "top-level", baseDir: base };
+  const declarations = settings.extensions ?? [];
+  if (!Array.isArray(declarations) || declarations.some(entry => typeof entry !== "string")) {
+    throw new Error("Invalid project extensions in .pi/settings.json");
+  }
+  const resolved = path => manager.resolvePathFromBase(path, base);
+  const check = (path, optional = false) => checkExtensionSource(root, resolved(path), path, optional);
+  const packages = manager.dedupePackages((settings.packages ?? []).map(pkg => ({ pkg, scope: "project" })));
+  for (const { pkg } of packages) {
+    const source = typeof pkg === "string" ? pkg : pkg.source;
+    const parsed = manager.parseSource(source);
+    // Only the checkout's local packages belong to this inventory.
+    if (parsed.type !== "local") continue;
+    const target = checkedPath(root, resolved(parsed.path), source, { directory: true, optional: true });
+    if (!target) continue;
+    const packageRoot = resolved(parsed.path);
+    if (statSync(target).isFile()) {
+      manager.addResource(entries, packageRoot, metadata, true);
+      continue;
+    }
+    const packageJson = checkedPath(root, join(packageRoot, "package.json"), source, { optional: true });
+    const manifest = packageJson ? JSON.parse(readFileSync(packageJson, "utf8").replace(/^\uFEFF/, "")) : {};
+    const path = relative(root, join(packageRoot, "package.json")).split(sep).join("/");
+    const extensions = manifest.pi?.extensions;
+    checkPackageExtensionInputs(root, path, manifest, Array.isArray(extensions) ? extensions : []);
+    checkExtensionSource(root, join(packageRoot, "extensions"), source, true);
+    const filter = typeof pkg === "object" ? pkg : undefined;
+    if (filter?.autoload === false) manager.applyPackageDeltaFilter(packageRoot, filter.extensions ?? [], "extensions", entries, metadata);
+    else if (filter?.extensions !== undefined) manager.applyPackageFilter(packageRoot, filter.extensions, "extensions", entries, metadata);
+    else if (filter || (manifest.pi && typeof manifest.pi === "object" && !Array.isArray(manifest.pi))) {
+      if (filter) manager.collectDefaultResources(packageRoot, "extensions", entries, metadata);
+      else if (Array.isArray(extensions)) manager.addManifestEntries(extensions, packageRoot, "extensions", entries, metadata);
+    } else if (["extensions", "skills", "prompts", "themes"].some(name => existsSync(join(packageRoot, name)))) {
+      manager.collectDefaultResources(packageRoot, "extensions", entries, metadata);
+    } else {
+      // A local package with no resource inventory is handed to Pi as one extension.
+      checkExtensionSource(root, packageRoot, source);
+      const [entry] = manager.collectFilesFromPaths([packageRoot], "extensions");
+      if (!entry) throw declaredPathError(source);
+      manager.addResource(entries, entry, metadata, true);
+    }
+  }
+  for (const path of declarations) {
+    // Pi treats wildcards in settings as filters over explicit paths, not globs.
+    if (!/^[!+-]|[*?]/.test(path)) check(path, true);
+  }
+  manager.resolveLocalEntries(declarations, "extensions", entries, metadata, base);
+  check("./extensions", true);
+  const overrides = declarations.filter(path => /^[!+-]/.test(path));
+  manager.addManifestEntries(["./extensions", ...overrides], base, "extensions", entries, metadata);
+  return [...entries].filter(([, resource]) => resource.enabled).map(([path]) => relative(root, path).split(sep).join("/"));
+}
+
+function discoverProjectExtensions(root, declaredSources) {
+  const tracked = existsSync(join(root, ".git")) ? new Set(execFileSync("git", ["ls-files", "--cached", "-z"], {
+    cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  }).split("\0").filter(Boolean)) : undefined;
+  if (tracked && ![...tracked].some(path => path === ".pi" || path === ".pi/settings.json" ||
+      path === ".pi/extensions" || path.startsWith(".pi/extensions/"))) return;
+  let view = root;
+  const ownedFile = path => {
+    const canonical = checkedPath(root, join(root, path), path);
+    if (tracked && !tracked.has(relative(root, canonical).split(sep).join("/"))) throw declaredPathError(path);
+    return canonical;
+  };
+  try {
+    if (tracked) {
+      // Project conventions can be shadowed by an untracked index or ignore
+      // file. Give Pi the tracked names and only the metadata its resolver reads.
+      view = realpathSync(mkdtempSync(join(tmpdir(), "pi-project-inventory-")));
+      for (const path of [".pi", ".pi/extensions"]) {
+        if (tracked.has(path)) throw declaredPathError(path);
+      }
+      for (const path of tracked) {
+        const target = join(view, path);
+        mkdirSync(dirname(target), { recursive: true });
+        const metadata = path === ".pi/settings.json" || /(?:^|\/)(?:package\.json|\.gitignore|\.ignore|\.fdignore)$/.test(path);
+        writeFileSync(target, metadata ? readFileSync(ownedFile(path)) : "");
+      }
+    }
+    for (const entry of collectProjectExtensions(view)) {
+      declaredSources.set(entry, { kind: "extension", canonical: ownedFile(entry), tracked });
+    }
+  } finally {
+    if (view !== root) rmSync(view, { recursive: true, force: true });
+  }
+}
+
+function checkPackageExtensionInputs(root, path, manifest, extensions) {
   const base = dirname(join(root, path));
-  if (explicit && (!Array.isArray(extensions) || !extensions.every(entry => typeof entry === "string"))) return;
-  if (!explicit) checkExtensionSource(root, join(base, "extensions"), posix.join(dirname(path), "extensions"), true);
   let unstagedOllama = false;
-  for (const declaration of explicit ? extensions : []) {
+  for (const declaration of extensions) {
     if (/^[!+-]/.test(declaration)) continue;
     const label = posix.join(dirname(path), declaration);
     const target = resolve(base, declaration);
@@ -91,6 +181,18 @@ function discoverExtensions(root, manager, path, manifest, declaredSources) {
       checkExtensionSource(root, target, label);
     }
   }
+  return unstagedOllama;
+}
+
+function discoverExtensions(root, manager, path, manifest, declaredSources) {
+  // An object-valued pi manifest disables directory conventions, including
+  // when extensions is omitted or explicitly empty.
+  const explicit = manifest.pi && typeof manifest.pi === "object" && !Array.isArray(manifest.pi);
+  const extensions = manifest.pi?.extensions;
+  const base = dirname(join(root, path));
+  if (explicit && (!Array.isArray(extensions) || !extensions.every(entry => typeof entry === "string"))) return;
+  if (!explicit) checkExtensionSource(root, join(base, "extensions"), posix.join(dirname(path), "extensions"), true);
+  const unstagedOllama = checkPackageExtensionInputs(root, path, manifest, explicit ? extensions : []);
   // Use the extension branch of Pi's package collection. This avoids reading
   // other resource types and never evaluates an extension.
   const selected = new Map();
@@ -144,7 +246,7 @@ function workerTarget(checker, node, path) {
       base.expression.keywordToken === ts.SyntaxKind.ImportKeyword && base.expression.name.text === "meta") return args[0].text;
 }
 
-function discoverLaunchTargets(root, sources, entries) {
+function discoverLaunchTargets(root, sources, entries, projectSources) {
   // Declared entry points can be Node scripts with arbitrary filenames.
   const options = { allowJs: true, allowNonTsExtensions: true, noLib: true, noResolve: true, types: [] };
   const host = ts.createCompilerHost(options);
@@ -174,7 +276,9 @@ function discoverLaunchTargets(root, sources, entries) {
         const [generated, source] = generatedWorkerSources.get(path) ?? [];
         // A present target must itself be a file within the checkout, even for build outputs.
         const checkedFile = entry === generated && !statSync(target, { throwIfNoEntry: false }) ? join(root, source) : target;
-        if (url.search || url.hash || outsideCheckout(targetRelative) || !inTreeFile(checkedFile)) {
+        const tracked = projectSources.get(file.fileName);
+        if (url.search || url.hash || outsideCheckout(targetRelative) || !inTreeFile(checkedFile) ||
+            (tracked && !tracked.has(relative(root, realpathSync(checkedFile)).split(sep).join("/")))) {
           throw new Error(`${label} entry is missing or not a file inside the checkout: ${value}`);
         }
         entries.add(`worker:${entry}`);
@@ -203,6 +307,7 @@ export function discoverRuntimeEntries(root) {
       if (!declaredSources.has(entry)) declaredSources.set(entry, { kind: "bin", canonical: checkedPath(root, resolve(root, entry), entry) });
     }
   }
+  discoverProjectExtensions(root, declaredSources);
   // Include source entries even when they are selected dynamically by a launcher.
   // Generated Server domains have their own runtime entry paths in the inventory.
   const options = { cwd: root,
@@ -213,10 +318,12 @@ export function discoverRuntimeEntries(root) {
   }
   // Parse possible launchers once, independent of the number of runtime cases.
   const sources = new Map();
+  const projectSources = new Map();
   const sourceGlobs = ["packages", ...workspace.workspaces.filter(path => !path.startsWith("packages/"))]
     .map(path => `${path}/**/*.{ts,js,mjs,cts,cjs,mts}`);
-  for (const [path, { kind, canonical }] of declaredSources) {
+  for (const [path, { kind, canonical, tracked }] of declaredSources) {
     if (kind === "extension") entries.add(`extension:${path}`);
+    if (tracked) projectSources.set(canonical, tracked);
     if (path === bundledOllama || sources.has(canonical)) continue;
     const source = readFileSync(canonical, "utf8");
     if (kind === "bin" && shellShebang.test(source)) continue;
@@ -229,7 +336,7 @@ export function discoverRuntimeEntries(root) {
     const source = readFileSync(canonical, "utf8");
     if (/\b(?:Worker|fork)\b/.test(source)) sources.set(join(root, path), source);
   }
-  if (sources.size) discoverLaunchTargets(root, sources, entries);
+  if (sources.size) discoverLaunchTargets(root, sources, entries, projectSources);
   return [...entries].sort();
 }
 

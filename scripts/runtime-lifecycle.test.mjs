@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { DefaultPackageManager } from "@earendil-works/pi-coding-agent";
+import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { checkRuntimeInventory, discoverRuntimeEntries } from "./performance/runtime-inventory.mjs";
 import { requireRuntimeJob, validateRuntimeReport } from "./performance/runtime-report.mjs";
 
@@ -178,6 +178,54 @@ test("Pi convention extensions and their workers require coverage unless the man
     assert.deepEqual(discoverRuntimeEntries(root), []);
     assert.throws(() => checkRuntimeInventory(root, manifest), { message: [...extensions, worker].map(entry => `Stale runtime entry: ${entry}`).join("\n") });
   }
+});
+
+test("trusted project extension inventory uses tracked files and checks direct workers", async t => {
+  const root = realpathSync(fixture(t));
+  const put = (path, text) => {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  put("package.json", '{"workspaces":[]}');
+  put(".gitignore", ".pi/\n");
+  const nested = ".pi/extensions/nested";
+  const files = [".pi/extensions/demo.ts", `${nested}/entry.ts`, "extras/explicit.mjs", "extras/package/run.ts"];
+  put(files[0], 'throw new Error("inventory executed the extension");');
+  put(`${nested}/package.json`, '{"pi":{"extensions":["entry.ts"]}}');
+  put(files[1], 'new Worker(\nnew URL("./task.mjs", import.meta.url));');
+  put(`${nested}/task.mjs`, "export {};");
+  put(files[2], "export {};");
+  put(files[3], "export {};");
+  put("extras/package/package.json", '{"pi":{"extensions":["run.ts"]}}');
+  put("extras/dir/index.ts", "export {};");
+  put(".pi/extensions/disabled.ts", "export {};");
+  put(".pi/extensions/ignored.ts", "export {};");
+  put(".pi/extensions/.ignore", "ignored.ts\n");
+  put(".pi/settings.json", JSON.stringify({ extensions: ["../extras/explicit.mjs", "../extras/dir", "-extensions/disabled.ts"],
+    packages: ["./../extras/package"] }));
+  files.push("extras/dir/index.ts");
+  const agentDir = join(root, "private-agent");
+  const manager = new DefaultPackageManager({ cwd: root, agentDir,
+    settingsManager: SettingsManager.create(root, agentDir, { projectTrusted: true }) });
+  const pi = await manager.resolve();
+  assert.deepEqual(pi.extensions.filter(entry => entry.enabled && entry.metadata.scope === "project")
+    .map(entry => entry.path.slice(root.length + 1).replaceAll("\\", "/")).sort(), files.sort());
+  const expected = [...files.map(path => `extension:${path}`), `worker:${nested}/task.mjs`];
+  const manifest = { cases: [{ id: "project" }], coveredEntries: {}, exemptions: [] };
+  const assertCoverage = () => {
+    assert.throws(() => checkRuntimeInventory(root, manifest), { message: expected.map(entry => `Uncovered runtime entry: ${entry}`).join("\n") });
+    assert.deepEqual(checkRuntimeInventory(root, { ...manifest, coveredEntries: { project: expected } }), { discovered: 6, covered: 6 });
+  };
+  assertCoverage(); // Exported source trees and temporary fixtures can lack Git metadata.
+  execFileSync("git", ["init", "-q", "--template="], { cwd: root });
+  assert.deepEqual(discoverRuntimeEntries(root), []);
+  execFileSync("git", ["add", "-f", "--", ".pi", "extras", "package.json", ".gitignore"], { cwd: root });
+  put(".pi/extensions/index.ts", 'new Worker("untracked");');
+  put(".pi/extensions/.gitignore", "demo.ts\n");
+  put(".pi/extensions/personal.ts", "export {};");
+  assertCoverage();
+  put(".pi/settings.json", '{"extensions":["../../external.ts"]}');
+  assert.throws(() => discoverRuntimeEntries(root), /inside the checkout: \.\.\/\.\.\/external\.ts/);
 });
 
 test("Pi extension inventory rejects paths and symlinks outside the checkout", { skip: process.platform === "win32" }, t => {

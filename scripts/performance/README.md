@@ -125,7 +125,13 @@ and extensions regardless of filename suffix or general source scan exclusions.
 The pinned Pi package manager resolves declared files, directories, globs and
 overrides, and discovers conventional `extensions/` entries when a package has
 no `pi` manifest. An explicit manifest that omits extensions or sets an empty
-list disables that convention. The resolver does not execute extension code. Coverage is
+list disables that convention. Coverage is also required for trusted project
+extensions selected from `.pi/extensions/`
+or explicitly enabled through project settings, including local packages. Git
+checkouts use the index's file list so personal settings, ignore files and
+extensions cannot replace or hide tracked entries. Exported source trees use
+the files in the snapshot. The resolver reads only local inventory metadata and
+never installs or imports extensions. Coverage is
 registered against each selected file. The inventory rejects source paths and
 symlink targets outside the checkout. Binaries with a recognized shell shebang
 retain their inventory entries without JavaScript parsing. Model Router's
@@ -179,6 +185,8 @@ The three KV shards use the built-in TypeScript loader and the workspace source
 resolver. They enable Jiti's native-first loading so Pi can load the real
 Harness extensions without eagerly transforming their TypeScript graph. The
 watchdog measures the whole startup and still checks the workload event loop.
+The two 20K CPU trials verify that b7550 uses batch 2048, microbatch 1024 and
+flash attention disabled. The installed trial uses its own microbatch size.
 
 For the two-minute target, compare the longest matrix path from `changes` to
 `ci` with the longest existing required path on the same candidate. Include

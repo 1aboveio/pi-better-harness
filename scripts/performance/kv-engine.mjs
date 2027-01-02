@@ -111,11 +111,15 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
   const port = await loopbackPort();
   const log = join(work, "llama-server.log");
   const fd = openSync(log, "w", 0o600);
+  // b7550's non-flash CPU kernel is faster for long cold prefills of this
+  // small model. Keep the installed profile's separately measured batch size.
+  const batch = installed ? identity.batch : 2048;
+  const microbatch = installed ? identity.microbatch : 1024;
   const args = ["--model", model, "--host", "127.0.0.1", "--port", String(port), "--ctx-size", String(context),
     "--parallel", "1", "--seed", String(seed), "--threads", String(threads), "--threads-batch", String(threadsBatch), "--poll", "0", "--poll-batch", "0",
     "--device", "none", "--n-gpu-layers", "0", "--no-op-offload", "--fit", "off", "--no-context-shift",
-    ...(installed ? ["--flash-attn", "off", "--batch-size", String(identity.batch), "--ubatch-size", String(identity.microbatch)]
-      : ["--override-kv", `llama.context_length=int:${context}`, "--flash-attn", "on"]), "--cache-ram", "0", "--ctx-checkpoints", "0",
+    "--flash-attn", "off", "--batch-size", String(batch), "--ubatch-size", String(microbatch),
+    ...(installed ? [] : ["--override-kv", `llama.context_length=int:${context}`]), "--cache-ram", "0", "--ctx-checkpoints", "0",
     "--slot-save-path", unpack, "--no-webui"];
   const child = spawn(executable, args, { cwd: dirname(executable), stdio: ["ignore", fd, fd],
     env: { PATH: process.env.PATH, TMPDIR: work, GGML_METAL_DEVICE_INDEX: "-1" } });
@@ -169,12 +173,12 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
     const startup = readFileSync(log, "utf8");
     assert.match(startup, /offloaded 0\/\d+ layers to GPU/);
     assert.match(startup, /CPU KV buffer size/);
+    assert.match(startup, /flash_attn\s+= disabled/);
+    assert.match(startup, new RegExp(`n_batch\\s+= ${batch}\\b`));
+    assert.match(startup, new RegExp(`n_ubatch\\s+= ${microbatch}\\b`));
     if (installed) {
-      assert.match(startup, /flash_attn\s+= disabled/);
       assert.match(startup, /n_layer\s+= 1\b/);
       assert.match(startup, /n_head\s+= 1\b/);
-      assert.match(startup, /n_batch\s+= 2048\b/);
-      assert.match(startup, /n_ubatch\s+= 512\b/);
       assert.match(startup, new RegExp(`${context} cells,\\s+1 layers`));
     }
     const tokenize = async prompt => {
@@ -182,7 +186,7 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
       assert.ok(Array.isArray(tokens) && tokens.length > 0, "empty tokenizer response");
       return tokens;
     };
-    return { close, tokenize, identity: { ...identity, setupMs: performance.now() - started,
+    return { close, tokenize, identity: { ...identity, flashAttention: false, batch, microbatch, setupMs: performance.now() - started,
       ...(deadlines && { pid: child.pid, deadlines, threadsBatch }) },
     async reset() {
       const erased = await request("/slots/0?action=erase", {});
