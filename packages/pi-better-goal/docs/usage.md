@@ -43,6 +43,15 @@ no continuation send and keeps pauses and budgets in force. An accepted workflow
 continuation waits for its original start receipt, including across reload. When
 the evidence is unavailable, the coordinator reports what it could not confirm.
 
+For issue workflows, `/goal resume` checks the original scheduler. A single
+unchanged action can continue directly. When the choices change or several are
+available, select one from the list of units and actions. Cancel leaves the
+Goal as it was. If the decision changes while the list is open, review the
+fresh choices before continuing. Without an interactive UI, inspect the choice
+requirement and actions in `get_goal` under `decision.resume`. A conversational
+go-ahead cannot choose among actions. With automatic continuation off, a manual
+resume advances one action and preserves the setting and pending approvals.
+
 `replayGoalDecision` in `src/decision.ts` accepts one saved branch and returns its
 decision alongside the legacy lifecycle and continuation record. The workflow
 gate tests replay saved examples without attaching a session or invoking the

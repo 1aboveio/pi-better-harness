@@ -67,7 +67,8 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const { default: goal } = await import("../../pi-better-goal/src/index.ts");
     const { default: todo } = await import("../extensions/task-context/index.ts");
     const { foregroundProfile } = await import("../../pi-better-subagents/shared-runtime-profile.ts");
-    const { createGoalSnapshot, goalSetEntry } = await import("../../pi-better-goal/src/goal-state.ts");
+    const { createGoalSnapshot, goalSetEntry, goalWithStatus } = await import("../../pi-better-goal/src/goal-state.ts");
+    const { workflowEntry } = await import("../../pi-better-goal/src/workflow.ts");
     const { GOAL_DISPATCH_ENTRY } = await import("../../pi-better-goal/src/dispatch-receipt.ts");
     const { replayGoalDecision } = await import("../../pi-better-goal/src/decision.ts");
     const { GOAL_PANEL_START_EVENT } = await import("../../pi-better-goal/src/task-context.ts");
@@ -160,7 +161,44 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         try { await emit("session_shutdown"); }
         finally { await stopDaemon?.(); }
     });
+    const receiptBranch = entries.splice(0);
+    const skill = join(cwd, "rush-issues");
+    const path = join(skill, "SKILL.md");
+    const runDir = join(cwd, "run-1");
+    mkdirSync(join(skill, "scripts"), { recursive: true });
+    mkdirSync(runDir);
+    writeFileSync(path, "---\nname: rush-issues\nmetadata:\n  workflow-role: coordinator\n---\nCoordinate.\n");
+    const command = { name: "skill:rush-issues", source: "skill", path, args: "#1" };
+    pi.getCommands = () => [{ ...command, sourceInfo: { path } }];
+    const binding = { name: "rush-issues", path, role: "coordinator", planOwner: "workflow" };
+    const paused = goalWithStatus({ ...createGoalSnapshot("/skill:rush-issues #1", null, undefined, command), workflowBinding: binding }, "paused");
+    const planPath = join(runDir, "task-plan.json");
+    writeFileSync(planPath, JSON.stringify({ runId: "run-1", planRevision: 1, units: [
+        { id: "1", status: "pending" }, { id: "2", status: "pending" },
+        { id: "3", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: "Approve deployment" },
+    ] }));
+    const scheduler = join(skill, "scripts", "next-actions.mjs");
+    const repair = { action: "start-fix", unit: "1", detail: "Repair the check" };
+    const publish = { action: "deliver", unit: "2", detail: "Publish the release" };
+    const due = actions => writeFileSync(scheduler, `console.log(${JSON.stringify(JSON.stringify({ due: actions, waiting: [], mode: "full" }))}); process.exitCode = 1;`);
+    due([repair]);
+    entries.push({ type: "custom", id: branchId, customType: "pi-better-goal", data: goalSetEntry(paused, "command") });
+    pi.appendEntry("pi-better-workflow", workflowEntry(binding));
+    pi.appendEntry("pi-better-workflow-plan", { version: 1, kind: "set", owner: binding.name, path: planPath, runId: "run-1" });
+    const { workflowWake } = await import("../../pi-better-goal/src/workflow-gates.ts");
+    const checked = await workflowWake(entries, binding, { readOnly: true, reserveProbe: () => false });
+    assert.equal(checked.kind, "ready");
+    pi.appendEntry("pi-better-goal:decision", { version: 1, decision: {
+        goalId: paused.goalId, revision: 1, state: "paused", owner: "You", reason: "Goal paused.", nextAction: "Use /goal resume.", actions: [],
+        resume: { planRevision: 1, choices: checked.actions, approvals: checked.approvals, requireChoice: false },
+    } });
     await emit("session_start");
+    assert.match(render(), /Repair the check/);
+    assert.match(render(), /Approve deployment/);
+    assert.equal(messages.length, 0);
+    const repairBranch = entries.splice(0);
+    entries.push(...receiptBranch);
+    await emit("session_tree");
     const startupDecision = await decision();
     assert.equal(startupDecision.state, "waiting");
     assert.match(startupDecision.reason, /queued.*original start receipt/);
@@ -321,4 +359,29 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         assert.equal(messages.length, before + 1);
     }
     assert.match(render(), /todo.*0\/1 complete/);
+
+    entries.splice(0, entries.length, ...repairBranch);
+    await emit("session_tree");
+    const priorSends = messages.length;
+    await commands.get("goal").handler("recheck", ctx);
+    await emit("session_tree");
+    assert.match(render(), /Repair the check/);
+    assert.match(render(), /Approve deployment/);
+    due([repair, publish]);
+    let options;
+    const notices = [];
+    ctx.ui.notify = text => notices.push(text);
+    ctx.ui.select = async (_title, choices) => { options = choices; return undefined; };
+    await commands.get("goal").handler("resume", ctx);
+    assert.ok(options, notices.join("\n"));
+    assert.match(options[0], /Cancel/);
+    assert.match(options[1], /Repair the check/);
+    assert.match(options[2], /Publish the release/);
+    assert.match(render(), /Publish the release/);
+    assert.match(render(), /Approve deployment/);
+    assert.equal((await decision()).state, "paused");
+    const reads = historyReads;
+    for (let i = 0; i < 60; i++) assert.match(render(34), /unit 1/);
+    assert.equal(historyReads, reads);
+    assert.equal(messages.length, priorSends);
 });
