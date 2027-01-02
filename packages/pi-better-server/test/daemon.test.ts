@@ -281,18 +281,28 @@ describe("prompt disposition", () => {
     await waitFor("settling", () => existsSync(join(env.gateDir, "settle.started")));
 
     // Pi defers this prompt until agent_settled finishes; its response must wait for the real outcome.
-    const deferred = c.request({ type: "prompt", sessionId: id, message: "tool defer1" });
+    const deferred = c.request({ type: "prompt", sessionId: id, message: "tool defer1", messageId: "deferred" });
     await new Promise((r) => setTimeout(r, 150));
     // The deferred prompt counts as a starting turn, so a plain prompt is refused instead of racing it.
     const refused = await c.request({ type: "prompt", sessionId: id, message: "too early" });
     assert.equal(refused.success, false, JSON.stringify(refused));
     assert.match(refused.error, /already processing/i);
+    const request = { type: "get_hosted_input_receipt", sessionId: id, messageId: "deferred" };
+    const held = await c.request(request);
+    assert.equal(held.success, true, held.error);
+    assert.equal(held.data.handedToPi.status, "confirmed");
+    assert.deepEqual(held.data.history, { status: "unknown" });
+    assert.deepEqual(held.data.modelRequest, { status: "unknown" });
 
     writeFileSync(join(env.gateDir, "settle.release"), "1");
     const response = await deferred;
     assert.equal(response.success, true, JSON.stringify(response));
     assert.equal(response.data?.disposition, "started");
     await waitFor("tool running", () => gate(env, "defer1").started());
+    const continued = await c.request(request);
+    assert.deepEqual(continued.data.handedToPi, held.data.handedToPi);
+    assert.equal(continued.data.history.status, "confirmed");
+    assert.equal(continued.data.modelRequest.status, "confirmed");
     gate(env, "defer1").release();
     await waitFor("turn done", async () => (await isIdle(c, id)) && (await assistantTexts(c, id)).includes("tool-done:gate:defer1"));
     // Once the deferred turn ended nothing stays marked: a plain prompt works again.
@@ -438,7 +448,7 @@ describe("steer", () => {
     const id = await createSession(c, env);
     assert.equal((await c.request({ type: "prompt", sessionId: id, message: "first" })).success, true);
     await waitFor("history", async () => (await assistantTexts(c, id)).includes("echo:first") && (await isIdle(c, id)));
-    c.sendRaw(`${JSON.stringify({ id: "p1", type: "prompt", sessionId: id, message: "/slow g9" })}\n${JSON.stringify({ id: "p2", type: "prompt", sessionId: id, message: "tool g10", streamingBehavior: "steer" })}\n`);
+    c.sendRaw(`${JSON.stringify({ id: "p1", type: "prompt", sessionId: id, message: "/slow g9" })}\n${JSON.stringify({ id: "p2", type: "prompt", sessionId: id, message: "tool g10", messageId: "stranded", streamingBehavior: "steer" })}\n`);
     assert.equal((await c.responseFor("p2")).success, true);
     await waitFor("starter held", () => gate(env, "g9").started());
     gate(env, "g9").release();
@@ -447,6 +457,11 @@ describe("steer", () => {
     gate(env, "g10").release();
     await waitFor("queued turn done", async () => (await assistantTexts(c, id)).includes("tool-done:gate:g10") && (await isIdle(c, id)));
     await waitFor("agent_settled after each turn", () => c.events.filter((e) => e.event?.type === "agent_settled").length === 2);
+    const receipt = await c.request({ type: "get_hosted_input_receipt", sessionId: id, messageId: "stranded" });
+    assert.equal(receipt.success, true, receipt.error);
+    assert.equal(receipt.data.handedToPi.status, "confirmed");
+    assert.deepEqual(receipt.data.history, { status: "unknown" });
+    assert.deepEqual(receipt.data.modelRequest, { status: "unknown" });
     const types = c.events.map((e) => e.event?.type);
     assert.equal(types.lastIndexOf("agent_settled") > types.lastIndexOf("agent_end"), true, "agent_settled follows the queued turn");
   });

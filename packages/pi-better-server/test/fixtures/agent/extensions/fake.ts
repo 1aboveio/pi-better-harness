@@ -36,12 +36,21 @@ export default function (pi: ExtensionAPI) {
   // `hold <gate>` holds the starting prompt open on that gate, then handles the input so no turn runs.
   pi.on("input", async (event) => {
     if (logFile()) appendFileSync(`${logFile()}.inputs`, `${JSON.stringify({ text: event.text, source: event.source })}\n`);
+    if (event.text === process.env.PI_FAKE_HELD_INPUT) await holdGate("before-pi-admits");
+    if (process.env.PI_FAKE_RECEIPT_INTERCEPT === "1" && event.text === "receipt extension echo" && event.source === "rpc") {
+      pi.sendUserMessage(event.text, { deliverAs: "followUp" });
+      return { action: "handled" as const };
+    }
     if (event.text.startsWith("hold ")) {
       await holdGate(event.text.slice(5).trim());
       return { action: "handled" as const };
     }
     return event.text.startsWith("swallow") ? { action: "handled" as const } : { action: "continue" as const };
   });
+
+  if (process.env.PI_FAKE_RECEIPT_CONTEXT === "1") {
+    pi.on("context", event => ({ messages: event.messages.filter(message => message.role !== "user" || textOf(message) !== "removed from request") }));
+  }
 
   // `/kick <text>` starts a turn from inside the extension, so no daemon prompt is waiting on it.
   pi.registerCommand("kick", { description: "Start a turn with the given text", handler: async (args) => void pi.sendUserMessage(args) });
@@ -68,12 +77,15 @@ export default function (pi: ExtensionAPI) {
     baseUrl: "http://127.0.0.1:1",
     apiKey: "fake-key",
     api: "fake-api" as never,
-    models: [{ id: "fake-1", name: "Fake 1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 4096 }],
+    models: [{ id: "fake-1", name: "Fake 1", reasoning: false, input: process.env.PI_FAKE_INPUT_LEDGER === "1" ? ["text", "image"] : ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 4096 }],
     streamSimple(model, context) {
       const stream = createAssistantMessageEventStream();
       const messages = context.messages as Array<{ role: string; content?: unknown; toolName?: string }>;
       if (logFile()) {
         appendFileSync(logFile(), `${JSON.stringify({ at: Date.now(), messages: messages.map((m) => ({ role: m.role, text: textOf(m) })) })}\n`);
+        if (process.env.PI_FAKE_INPUT_LEDGER === "1") {
+          appendFileSync(`${logFile()}.requests`, `${JSON.stringify(messages)}\n`);
+        }
       }
       // Pi appends hidden Goal updates as user messages. Look for the fixture
       // command only in this input batch, never across a tool result or reply.
@@ -141,10 +153,15 @@ export default function (pi: ExtensionAPI) {
     description: "Block until the test releases the named gate",
     parameters: Type.Object({ name: Type.String() }),
     async execute(_id, params, signal) {
+      if (process.env.PI_FAKE_INPUT_LEDGER === "1") appendFileSync(`${logFile()}.tools`, `${params.name}\n`);
       writeFileSync(join(gateDir(), `${params.name}.started`), String(Date.now()));
+      const holdOnAbort = process.env.PI_FAKE_HOLD_GATE_ON_ABORT === params.name;
+      if (holdOnAbort) signal?.addEventListener("abort", () => {
+        writeFileSync(join(gateDir(), `${params.name}.aborted`), "1");
+      }, { once: true });
       const release = join(gateDir(), `${params.name}.release`);
       const deadline = Date.now() + 20_000;
-      while (!existsSync(release) && !signal?.aborted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+      while (!existsSync(release) && (holdOnAbort || !signal?.aborted) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
       writeFileSync(join(gateDir(), `${params.name}.finished`), String(Date.now()));
       return { content: [{ type: "text", text: `gate:${params.name}` }], details: {} };
     },

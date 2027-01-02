@@ -11,7 +11,10 @@
     { "id": "subagent-park-resume", "limits": { "wallMs": 50000, "heartbeatMs": 7000, "cpuMs": 40000, "memoryBytes": 2147483648, "fileDescriptors": 512, "processStarts": 100, "ioBytes": 1073741824 } },
     { "id": "subagent-cancel", "limits": { "wallMs": 25000, "heartbeatMs": 6000, "cpuMs": 22000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } },
     { "id": "receipt-replay", "limits": { "wallMs": 20000, "heartbeatMs": 5000, "cpuMs": 16000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } },
-    { "id": "runtime-cancel", "limits": { "wallMs": 25000, "heartbeatMs": 6000, "cpuMs": 22000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } }
+    { "id": "runtime-cancel", "limits": { "wallMs": 25000, "heartbeatMs": 6000, "cpuMs": 22000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } },
+    { "id": "kv-structure", "shard": "kv-structure", "limits": { "wallMs": 100000, "heartbeatMs": 7000, "cpuMs": 160000, "memoryBytes": 1610612736, "fileDescriptors": 512, "processStarts": 160, "ioBytes": 1073741824 } },
+    { "id": "kv-completions", "shard": "kv-completions", "seed": 42, "limits": { "wallMs": 113000, "heartbeatMs": 7000, "cpuMs": 360000, "memoryBytes": 1610612736, "fileDescriptors": 256, "processStarts": 24, "ioBytes": 536870912 } },
+    { "id": "kv-responses", "shard": "kv-responses", "seed": 42, "limits": { "wallMs": 113000, "heartbeatMs": 7000, "cpuMs": 360000, "memoryBytes": 1610612736, "fileDescriptors": 256, "processStarts": 24, "ioBytes": 536870912 } }
   ],
   "coveredEntries": {
     "subagent-park-resume": [

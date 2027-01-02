@@ -9,11 +9,14 @@
 
 <p align="center"><strong>Make <a href="https://pi.dev">Pi</a> a reliable coding agent.</strong> Track progress in Todo and keep using the prompt while tests run or a subagent reviews your code.</p>
 
-[Watch the terminal demo in HD · MP4, 31s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
+<p align="center">
+  <strong><a href="https://1aboveio.github.io/pi-better-harness/demo/">Try the interactive demo</a></strong> ·
+  <a href="https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4">Watch in HD (MP4, 31s)</a>
+</p>
 
 <p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4">
-    <img src="https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-previews-v1/csv-release-check-1080p60.webp" width="896" alt="Pi Better Harness runs a CSV release check in the terminal.">
+  <a href="https://1aboveio.github.io/pi-better-harness/demo/">
+    <img src="https://1aboveio.github.io/pi-better-harness/demo/tour-v1.webp" width="896" alt="Pi Better Harness reviews a PR, fixes a failing CSV test and compares two reviews. Open the interactive demo.">
   </a>
 </p>
 

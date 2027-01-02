@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import type { DaemonClient } from "../client.ts";
+import { HOSTED_INPUT_CAPABILITY } from "../protocol.ts";
 import type { Subcommand } from "./context.ts";
 import { resolveSession } from "./sessions.ts";
 
@@ -11,7 +13,13 @@ export async function deliverMessage(client: DaemonClient, sessionId: string, me
   const running = (state.data as { isStreaming: boolean }).isStreaming;
   // Mid-turn the message is queued for the next model call; an idle session starts a new turn with it.
   // `streamingBehavior` covers a turn that starts between the state check and the prompt.
-  const reply = await client.call(running ? { type: "steer", sessionId, message } : { type: "prompt", sessionId, message, streamingBehavior: "steer" });
+  const input = { sessionId, message, messageId: randomUUID(),
+    ...(running ? { type: "steer" } : { type: "prompt", streamingBehavior: "steer" }) };
+  const reply = await client.call(input).catch(error => {
+    if (!client.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY)) throw error;
+    const command = running ? "steer" : 'prompt with streamingBehavior "steer"';
+    throw new Error(`${String(error)}. For a lookup-only retry, use the original ${command} with messageId ${input.messageId} and retryOnly true on session ${sessionId}.`, { cause: error });
+  });
   // A Codex host says how it delivered (a turn can start or end between the check and the call).
   const said = reply.data as { delivered?: string; failure?: string } | undefined;
   const delivered = said?.delivered === "steer" || said?.delivered === "prompt" ? said.delivered : running ? "steer" : "prompt";

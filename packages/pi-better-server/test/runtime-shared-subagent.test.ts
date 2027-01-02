@@ -17,6 +17,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   skip: !["darwin", "linux"].includes(process.platform), timeout: 55000,
 }, async t => {
   const installedRoot = process.env.SHARED_SUBAGENT_UPDATE_ROOT;
+  const legacySource = process.env.SHARED_SUBAGENT_LEGACY_ROOT;
   const installedPi = process.env.SHARED_SUBAGENT_INSTALLED_PI;
   const sdkHost = process.env.SHARED_SUBAGENT_SDK_HOST;
   const alternatePi = process.env.SHARED_SUBAGENT_ALTERNATE_PI;
@@ -37,12 +38,14 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   mkdirSync(workspace, { mode: 0o700 });
   const requests: string[] = [];
   const bgRelease = join(directory, "release-background");
+  const pressureBackgroundRelease = join(directory, "release-pressure-background");
   const model = await startContinuationModel(directory, prompt => requests.push(prompt));
   const children: ReturnType<typeof foreground>[] = [];
   const workerPids = new Set<number>();
   let passed = false;
   t.after(async () => {
     writeFileSync(bgRelease, "");
+    writeFileSync(pressureBackgroundRelease, "");
     const kill = (pid: number, group = false) => {
       try { process.kill(group ? -pid : pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
     };
@@ -83,7 +86,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     }
     throw new Error(`${label}. See ${directory}`);
   }
-  function foreground(name: string, currentSession: string | null = sessionFile) {
+  function foreground(name: string, currentSession: string | null = sessionFile, sourceTree?: string) {
     const log = openSync(join(directory, `${name}.log`), "w", 0o600);
     const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
     let sequence = 0;
@@ -92,6 +95,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const child = spawn(installedPi ?? process.execPath, installedPi ? args : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
         PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name, SHARED_SUBAGENT_ORDINARY: "1",
+        ...(sourceTree && { SHARED_SUBAGENT_SOURCE_TREE: sourceTree }),
         ...(alternatePi && { PI_PACKAGE_DIR: alternatePi }),
         ...(sdkHost && { SHARED_SUBAGENT_SDK_HOST: sdkHost }),
         ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },
@@ -119,6 +123,76 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     return { process: child, exit, ready: result("ready"), send,
       resume() { writeFileSync(file("resume"), ""); return result("resumed"); },
       async call(command: object) { return result(`reply-${send(command)}`); } };
+  }
+  const launch = (key: string, prompt = key) => ({ key, tool: "subagent_spawn",
+    params: { prompt, model: "test/model", clean: true, callback: false, tools: "read", skills: [], isolation: false } });
+  const control = (tool: string, id: string) => ({ tool, key: tool, params: { id } });
+  if (legacySource) {
+    const old = foreground("old", sessionFile, realpathSync(legacySource));
+    children.push(old);
+    const legacy = await old.ready;
+    const prompt = "hold across mixed-generation startup";
+    const digest = createHash("sha256").update(prompt).digest("hex");
+    writeFileSync(join(directory, `control-${digest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+    const request = launch("legacy-held", prompt);
+    const receipt = await old.call(request);
+    const id = receipt.details?.runId;
+    assert.ok(id, JSON.stringify(receipt));
+    await until("legacy worker reached the offline model", () => requests.includes(prompt) ? true : undefined);
+    const path = join(legacy.root, SHARED_BACKGROUND_DATABASE);
+    const raw = new DatabaseSync(path, { readOnly: true });
+    t.after(() => raw.close());
+    const slots = () => Number(raw.prepare("SELECT count(*) AS n FROM shared_background_active").get()!.n);
+    assert.equal(slots(), 1);
+    assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='shared_subagent_launch_rate_v1'").get(), undefined);
+    const candidate = foreground("candidate", sessionFile);
+    children.push(candidate);
+    assert.equal((await candidate.ready).root, legacy.root);
+    const store = openStore({ path, sharedBackground: true });
+    t.after(() => store.close());
+    const journal = store.sharedSubagentLaunchJournal();
+    const row = journal.lookup(id)!;
+    workerPids.add(row.attempt.writerPid!);
+    assert.equal(row.writer.instance, legacy.instance);
+    assert.equal((await candidate.call(request)).details?.runId, id);
+    assert.equal(journal.admissionStatus().chargedStarts, 0);
+    assert.equal((await candidate.call(control("subagent_result", id))).verified, true);
+    const subsequentLegacy = await old.call(launch("legacy-after-candidate-starts"));
+    assert.ok(subsequentLegacy.details?.runId, JSON.stringify(subsequentLegacy));
+    await until("subsequent legacy worker settled", () => journal.lookup(subsequentLegacy.details.runId)?.outcome === "completed" ? true : undefined);
+    assert.equal(journal.admissionStatus().chargedStarts, 0, "legacy starts are counted as slots, but absent from rate accounting");
+    const bg = store.backgroundRequests();
+    const backgroundWriter = { instance: legacy.instance, pid: legacy.pid, start: legacy.backgroundStart };
+    assert.equal(typeof backgroundWriter.start, "string");
+    for (let i = 0; i < 31; i++) bg.accept("mixed-generation-cap", String(i), "fixture", backgroundWriter, { capacity: 32 });
+    assert.equal(slots(), 32);
+    for (const [client, name] of [[candidate, "candidate"], [old, "legacy"]] as const) {
+      assert.match(JSON.stringify(await client.call(launch(`too-many-${name}`))), /capacity|concurrent/i);
+    }
+    assert.equal(slots(), 32);
+    assert.equal(journal.admissionStatus().chargedStarts, 0);
+    assert.equal((await candidate.call(control("subagent_stop", id))).status, "requested");
+    await until("the older writer settled the cancellation", () => journal.lookup(id)?.outcome === "killed" ? true : undefined);
+    workerPids.delete(row.attempt.writerPid!);
+    assert.equal(slots(), 31);
+    const next = await candidate.call(launch("new-generation-post-stop"));
+    assert.ok(next.details?.runId, JSON.stringify(next));
+    assert.equal(journal.admissionStatus().chargedStarts, 1);
+    await until("new generation worker settled", () => journal.lookup(next.details.runId)?.outcome === "completed" ? true : undefined);
+    assert.equal((await old.call(launch("new-generation-post-stop"))).details?.runId, next.details.runId);
+    assert.equal(journal.admissionStatus().chargedStarts, 1);
+    for (let i = 0; i < 31; i++) bg.finish("mixed-generation-cap", String(i), {}, backgroundWriter);
+    assert.equal(slots(), 0);
+    assert.equal(requests.filter(value => value === prompt).length, 1);
+    const mixed = { oldPid: legacy.pid, candidatePid: candidate.process.pid, oldRun: id,
+      legacyAfterStartup: subsequentLegacy.details.runId, newRun: next.details.runId,
+      saturation: 32, legacyCharge: 0, candidateCharge: 1, finalSlots: slots(), oldOutcome: journal.lookup(id)?.outcome };
+    t.diagnostic(JSON.stringify(mixed));
+    saveReport("mixed-generation", { status: "passed", mixed });
+    for (const client of [old, candidate]) { client.send({ tool: "quit" }); client.process.stdin!.end(); }
+    assert.deepEqual(await Promise.all([old.exit, candidate.exit]), [{ code: 0, signal: null }, { code: 0, signal: null }]);
+    passed = true;
+    return;
   }
   const first = foreground("first"), second = foreground("second");
   children.push(first, second);
@@ -149,9 +223,6 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const bg = coordinator.backgroundRequests();
   const operation = (id: string) => database.prepare("SELECT data,outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(id);
   const count = () => database.prepare("SELECT COUNT(*) AS count FROM shared_background_active").get()!.count;
-  const launch = (key: string, prompt = key) => ({ key, tool: "subagent_spawn",
-    params: { prompt, model: "test/model", clean: true, callback: false, tools: "read", skills: [], isolation: false } });
-  const control = (tool: string, id: string) => ({ tool, key: tool, params: { id } });
 
   const held = "held-shared-worker";
   assert.deepEqual(await first.call({ tool: "attach" }), { attached: true });
@@ -231,10 +302,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   for (const host of unrelated) { host.send({ tool: "quit" }); host.process.stdin!.end(); }
   assert.deepEqual(await Promise.all(unrelated.map(host => host.exit)), [{ code: 0, signal: null }, { code: 0, signal: null }]);
   const bgMarker = join(directory, "background-pids");
-  const backgroundLaunch = (key: string) => ({ key, tool: "bg_task_spawn", params: {
+  const backgroundLaunch = (key: string, release = bgRelease) => ({ key, tool: "bg_task_spawn", params: {
     shell: false, callback: false, timeout_seconds: 40, argv: [process.execPath, "-e", `const fs=require('node:fs');
       fs.appendFileSync(process.argv[1],process.pid+'\\n');
-      const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);console.log('shared background complete')}},25)`, bgMarker, bgRelease],
+      const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);console.log('shared background complete')}},25)`, bgMarker, release],
   } });
   const liveBackground = await observer.call(backgroundLaunch("shared-background"));
   const backgroundId = liveBackground.details?.id, operationId = liveBackground.details?.operationId;
@@ -348,8 +419,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const contended = "terminal-under-contention";
   const contendedDigest = createHash("sha256").update(contended).digest("hex");
   writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
-  const contendedId = (await owner.call(launch(contended))).details?.runId;
-  assert.ok(contendedId);
+  await until("saturation probe retry ticket expired", () => journal.admissionStatus().queuedOwners === 0 ? true : undefined);
+  const contendedReceipt = await owner.call(launch(contended));
+  const contendedId = contendedReceipt.details?.runId;
+  assert.ok(contendedId, JSON.stringify(contendedReceipt));
   if (replacement) {
     const child = journal.lookup(contendedId)!;
     assert.equal(child.writer.instance, replacement);
@@ -389,6 +462,80 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(count(), 0);
   saveReport("contended-terminal-verified", { contendedTerminal: { id: contendedId, ownerPid: contendedAttempt.capacityOwner.pid, outcome: "completed", remainingReservations: 0 } });
 
+  let pressureAttempts = 0;
+  if (!installedRoot) {
+    const pressureBackground = await observer.call(backgroundLaunch("background-during-burst", pressureBackgroundRelease));
+    const pressureBackgroundId = pressureBackground.details?.id;
+    assert.ok(pressureBackgroundId, JSON.stringify(pressureBackground));
+    const pressureBackgroundStatus = { tool: "background_status", params: { id: pressureBackgroundId } };
+    await until("Background running before burst", async () => (await observer.call(pressureBackgroundStatus))?.status === "running" ? true : undefined);
+    const prompt = "stop-during-launch-pressure";
+    const pressureDigest = createHash("sha256").update(prompt).digest("hex");
+    writeFileSync(join(directory, `control-${pressureDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+    const pressureId = (await observer.call(launch(prompt))).details?.runId;
+    assert.ok(pressureId);
+    await until("pressure worker bootstrapped", () => requests.includes(prompt) ? true : undefined);
+    await until("control foreground has a cold adapter", async () =>
+      (await owner.call({ tool: "subagent-state" }))?.state === "prepared" ? true : undefined);
+    workerPids.add(JSON.parse(String(operation(pressureId)?.data)).writerPid);
+    const bad = { ...launch("bad").params, isolation: false, git_clone_workspace: true };
+    const batch = { tool: "subagent_spawn_batch", key: "burst", params: { shared: bad, onCapacity: "launch-available",
+      jobs: Array.from({ length: 160 }, (_, index) => ({ prompt: `failed-start-${index}` })) } };
+    const before = journal.admissionStatus();
+    const started = Date.now();
+    const burst = observer.call(batch);
+    void burst.catch(() => undefined);
+    await until("burst began charging slots", () => journal.admissionStatus().chargedStarts > before.chargedStarts ? true : undefined);
+    const stopped = owner.call({ tool: "launch-adapter-pressure", params: { id: pressureId } });
+    const peerLaunch = owner.call(launch("peer-during-burst"));
+    const [failures, peer, overloaded] = await Promise.all([burst, peerLaunch, stopped]);
+    assert.ok(overloaded.cold && overloaded.warm, JSON.stringify(overloaded));
+    const { cold, warm } = overloaded;
+    assert.equal(cold.state, "prepared");
+    assert.equal(warm.state, "active");
+    for (const wave of [cold, warm]) {
+      assert.equal(wave.queueRefusals, 60, JSON.stringify(wave));
+      assert.ok(wave.checksAtControl <= 9, JSON.stringify(wave)); // At most two proofs per admitted launch plus control.
+    }
+    assert.equal(overloaded.metrics.peakLaunchRequests, 4);
+    assert.equal(cold.response.status, "running");
+    assert.equal(warm.response.status, "requested", JSON.stringify(warm.response));
+    assert.ok(failures.details.failed.length > 0 && failures.details.skipped.length > 0, JSON.stringify(failures.details));
+    assert.ok(failures.details.failed.every(({ reason }: { reason: string }) => /Choose either live checkout/.test(reason)));
+    assert.equal(failures.details.launched.length, 0);
+    assert.match(failures.content[0].text, /capacity unavailable.*Retry/s);
+    const after = journal.admissionStatus();
+    assert.equal(after.chargedStarts - before.chargedStarts, failures.details.failed.length + Number(Boolean(peer.details?.runId)));
+    assert.ok(after.chargedStarts - before.chargedStarts <= 32 + Math.ceil((Date.now() - started) * 12 / 1000));
+    assert.ok(after.queuedOwners <= 2);
+    assert.deepEqual(await observer.call(batch), failures);
+    assert.equal(journal.admissionStatus().chargedStarts, after.chargedStarts);
+    const peerId = peer.details?.runId ?? await until("second parent progresses while first keeps requesting", async () => {
+      const key = String(Date.now());
+      const [rival, result] = await Promise.all([
+        observer.call({ ...launch(`rival-${key}`), params: bad }),
+        owner.call(launch(`peer-${key}`, "peer-during-burst")),
+      ]);
+      assert.match(rival.error, /Choose either live checkout|capacity unavailable/);
+      if (result.details?.runId) return result.details.runId;
+      assert.match(result.error, /capacity unavailable/);
+    });
+    await until("peer exited and pressure cancellation settled", () => operation(peerId)?.outcome === "completed"
+      && operation(pressureId)?.outcome === "killed" && count() === 1 ? true : undefined);
+    assert.equal((await observer.call(pressureBackgroundStatus))?.status, "running");
+    writeFileSync(pressureBackgroundRelease, "");
+    await until("mixed pressure returned to baseline", () => count() === 0 ? true : undefined);
+    pressureAttempts = 2;
+    const bounded = { failedStarts: failures.details.failed.length, skipped: failures.details.skipped.length,
+      chargedBefore: before.chargedStarts, chargedAfter: after.chargedStarts, queuedOwners: after.queuedOwners,
+      peerId, pressureId, pressureBackgroundId, cold, warm, slotsAfterSubagents: 1, remainingReservations: count() };
+    t.diagnostic(JSON.stringify({ bounded }));
+    saveReport("launch-pressure-verified", { bounded });
+    // Drain retry tickets before the independent crash scenario, even when a
+    // refused peer request left behind its unused turn.
+    await until("pressure queue expired", () => journal.admissionStatus().queuedOwners === 0 ? true : undefined);
+  }
+
   const ownerExit = "owner-exit";
   const ownerExitDigest = createHash("sha256").update(ownerExit).digest("hex");
   writeFileSync(join(directory, `control-${ownerExitDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
@@ -416,7 +563,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     { id: exitedId, status: "outcome_unknown", outcome: "outcome_unknown", verified: false });
   assert.equal(requests.filter(prompt => prompt === held).length, 1);
   assert.equal(requests.filter(prompt => prompt === ownerExit).length, 1);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3 + pressureAttempts);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
   await until("idle launch adapter released", async () =>
@@ -442,7 +589,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     updated.process.stdin!.end();
     assert.deepEqual(await updated.exit, { code: 0, signal: null });
   }
-  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 3, modelTurns: requests.length }));
+  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 3 + pressureAttempts, modelTurns: requests.length }));
   saveReport("complete", { status: "passed", ownerExit: { id: exitedId, outcome: "outcome_unknown", executions: 1 }, maintenanceReads });
   passed = true;
 });

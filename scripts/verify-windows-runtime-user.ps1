@@ -386,6 +386,16 @@ try {
             } catch { Write-Host 'Embedded active RPC timing could not be read.' }
         }
         try {
+            $launch = [WindowsCorporateCapture]::ReadEmbeddedLaunch($timeline)
+            if ($launch) {
+                $fields = $launch.Split("`t")
+                Write-Host "Windows Embedded initial launch: result=$($fields[1]) elapsedMs=$($fields[2])"
+            }
+            $drain = [WindowsCorporateCapture]::ReadEmbeddedDrain($timeline)
+            if ($drain) {
+                $fields = $drain.Split("`t")
+                Write-Host "Windows Embedded release: before=$($fields[1]) firstSampleRemaining=$($fields[2]) new=$($fields[3]) exitedMs=$($fields[4]) sampledMs=$($fields[5])"
+            }
             $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
             if ($phases) {
                 $ms = $phases.Split("`t")
@@ -404,7 +414,13 @@ try {
                 Write-Host "Windows Embedded foregrounds (first reply/lifetime ms): $($times -join ', ')"
             }
         } catch { Write-Host 'Embedded timing unavailable.' }
-        if ($acceptanceFailed -or $cleanupErrors.Count) {
+        if (($acceptanceFailed -or $cleanupErrors.Count) -and $HarnessCheck -eq 'direct') {
+            try {
+                $diagnostic = [WindowsCorporateCapture]::ReadProductDiagnostic($timeline)
+                if ($diagnostic) { Write-Host "Windows installed Direct diagnostic (ordinary): $diagnostic" }
+                else { Write-Host 'Windows installed Direct diagnostic unavailable.' }
+            } catch { Write-Host 'Windows installed Direct diagnostic unavailable.' }
+        } elseif ($acceptanceFailed -or $cleanupErrors.Count) {
             try {
                 $diagnostics = @([WindowsCorporateCapture]::ReadEmbeddedDiagnostics($timeline))
                 if (!$diagnostics.Count) { Write-Host 'Windows Embedded diagnostic unavailable.' }

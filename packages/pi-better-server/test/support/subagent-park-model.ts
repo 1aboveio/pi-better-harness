@@ -12,6 +12,9 @@ export default function offline(pi: ExtensionAPI) {
       turn++;
       const stream = createAssistantMessageEventStream();
       const gate = process.env.LAUNCH_RELEASE!, entered = process.env.LAUNCH_ENTERED!;
+      const capacityGate = process.env.CONTINUATION_CAPACITY_GATE;
+      const blocker = capacityGate && context.messages.some(message => message.role === "user"
+        && JSON.stringify(message.content).includes("Hold a capacity slot"));
       if (turn === 1) {
         const proof = JSON.stringify({ pid: process.pid, model: model.id });
         writeFileSync(entered, proof);
@@ -22,7 +25,11 @@ export default function offline(pi: ExtensionAPI) {
         const spawnResult = results.find(m => m.toolName === "bg_task_spawn");
         const waitResult = results.find(m => m.toolName === "wait_for_operations");
         let call: any;
-        if (!spawnResult) call = { name: "bg_task_spawn", arguments: { argv: [process.execPath, "-e", `const fs=require('fs'); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(gate)})){clearInterval(t);console.log('dependency complete')}},50)`], shell: false, name: "park-dependency" } };
+        if (blocker) call = undefined;
+        else if (!spawnResult) call = { name: "bg_task_spawn", arguments: { argv: [process.execPath, "-e", `const fs=require('fs');
+          if(process.argv[2])fs.appendFileSync(process.argv[2], String(process.pid)+String.fromCharCode(10));
+          const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);console.log('dependency complete')}},50)`,
+          gate, ...(process.env.CONTINUATION_DEPENDENCY_STARTS ? [process.env.CONTINUATION_DEPENDENCY_STARTS] : [])], shell: false, name: "park-dependency" } };
         else if (!waitResult) {
           const text = spawnResult.content?.filter((p:any)=>p.type === "text").map((p:any)=>p.text).join(" ") ?? "";
           const id = spawnResult.details?.id ?? text.match(/bgs_[a-f0-9]{20}/)?.[0];
@@ -54,6 +61,10 @@ export default function offline(pi: ExtensionAPI) {
       if (process.env.CONTINUATION_CANCEL === "1") {
         // Leave the first streaming request in flight until the normal stop tool cancels it.
         if (turn !== 1) throw new Error("Cancelled fixture unexpectedly requested another model turn");
+      } else if (blocker && !existsSync(capacityGate)) {
+        const watcher = watch(process.env.LAUNCH_WORKSPACE!, () => {
+          if (existsSync(capacityGate)) { watcher.close(); finish(); }
+        });
       } else if (!resumed && turn === 2 && writerGate && !existsSync(writerGate)) {
         writeFileSync(`${writerGate}.entered`, JSON.stringify({ pid: process.pid }));
         const watcher = watch(process.env.LAUNCH_WORKSPACE!, () => {
@@ -61,6 +72,7 @@ export default function offline(pi: ExtensionAPI) {
         });
       } else if (resumed && turn === 1 && bootstrapGate && !existsSync(bootstrapGate)) {
         writeFileSync(`${bootstrapGate}.entered`, JSON.stringify({ pid: process.pid }));
+        if (capacityGate) writeFileSync(`${bootstrapGate}.entered.${process.pid}`, JSON.stringify({ pid: process.pid }));
         const watcher = watch(process.env.LAUNCH_WORKSPACE!, () => {
           if (existsSync(bootstrapGate)) { watcher.close(); finish(); }
         });

@@ -157,6 +157,95 @@ the next LLM call. `steer` on an idle session starts the next turn.
 `new_session`, `switch_session`, `fork` and `clone` are refused: one session id
 owns one session file.
 
+On a native daemon advertising `hosted-input-id-v1`, generate and retain a
+`messageId` (1 to 200 printable ASCII characters without spaces, for example a
+UUID) before sending `prompt`, `steer` or `follow_up`.
+Retain the exact session, command, text, images and `streamingBehavior` with
+it. After a lost reply, resend those fields with the original `messageId`,
+`retryOnly: true`, and a fresh RPC `id`. This only looks up a previous
+submission. The daemon returns the original Pi response when available, even
+after a restart. A conflicting request is refused. An absent record is also
+refused, so reconnecting to a new owner or finding a later run cannot admit
+the original request as new work. `expectedRunId` from `get_state` can pin a
+new submission to a particular target. Include it unchanged on retry.
+
+The daemon commits acceptance and the start of the SDK attempt separately.
+On reopen it can continue a confirmed unsent input only with the original
+idle target, session writer and current execution permissions. Active Pi runs
+cannot be restored by the native SDK. An interrupted attempt is never replayed.
+A success response retains Pi's original disposition and
+does not attest that a model or tool ran. Older clients can omit `messageId`
+and receive the same RPC response shape, without the ability to retry by ID.
+
+On a native daemon advertising `hosted-input-receipt-v1`, send
+`get_hosted_input_receipt { sessionId, messageId }` to inspect the original
+submission, including after a restart on the same owner. The query uses the
+original session's access checks and works for closed sessions without reopening
+them. `DaemonClient.getHostedInputReceipt(sessionId, messageId)` checks support
+before sending the query.
+
+The receipt reports four independent facts:
+
+- `received` confirms a durable input record exists.
+- `handedToPi` records when the daemon invoked Pi. Pi may still handle or refuse the input.
+- `history` identifies the transcript entry that Pi appended.
+- `modelRequest` identifies the first confirmed SDK provider request and the
+  message's zero-based index in its input transcript. Its `requestId` is local
+  to the daemon. Transport retries, tool execution, and task completion are
+  separate outcomes.
+
+Each stage without evidence reports `status: "unknown"`. In particular, a
+request whose identity was lost during an extension context or payload rewrite
+may remain unknown. An unknown receipt stage supplies no basis for a resend.
+When present, `recovery.status` reports `pending` for confirmed unsent work,
+`pending_verification` for a possibly dispatched input awaiting evidence, or
+`withdrawn` or `invalidated` with the reason the input will not be dispatched.
+Matching SDK evidence can update the original receipt. Records from older
+daemons without an explicit unsent marker cannot be recovered for dispatch.
+
+For cancellation on a native daemon advertising `hosted-cancel-receipt-v1`,
+send `cancel_run { sessionId, expectedRunId, action, operationId }`. Retain those
+fields and use `retryOnly: true` with a fresh RPC `id` to read the receipt after
+a disconnect or restart. The operation ID uses the same format as `messageId`.
+A lookup requires the same session authorization as the original operation.
+Reusing the ID with a different action or target is refused. Older clients can
+still send a run-scoped cancellation without an operation ID.
+
+The receipt reports `accepted` for a dequeue or abort request without observed
+termination, `terminated` once Pi's awaited abort settles, `rejected` for a
+refused operation, or `pending_verification` for a claim without a known result.
+Completed retrievals return the original `queue.steering` and `queue.followUp`.
+A pending claim never authorizes another dequeue or abort. On reconnecting to
+the same hosted session in the same Pi TUI, the remote editor reads an unconfirmed
+Esc receipt and restores recovered text alongside the current draft. The remote
+line console prints the `/abort-result` lookup command when sending `/abort`.
+
+Native daemons advertising `hosted-input-snapshot-v1` support
+`client_snapshot { sessionId, includeHostedInputs: true }`. Its `hostedInputs`
+view reports the original session's receipt metadata and the IDs currently in
+Pi's queues at the snapshot cursor. Input payloads and images are excluded from
+this receipt view. A legacy pending record can have unknown delivery stages
+even when its ID is absent from the live queues. A ledger read failure reports
+`hostedInputs.status: "unavailable"`.
+
+Subscribe with the snapshot's `generation` and `sinceSeq: lastSeq`. When the
+generation changed or the requested replay was truncated, this form of
+`subscribe` reports `truncated: true` and skips partial replay. Refresh the
+snapshot and subscribe again from its cursor. Apply `hosted_input_receipt`
+evidence patches and `hosted_input_recovery` changes by `messageId` and
+sequence. A `null` recovery change clears `pending_verification` after the
+submission reply is recorded. Confirmed history or model evidence also
+resolves `pending_verification`. Follow `hosted_input_queued` and
+`queue_update.queuedMessageIds` for live queue membership. Recovery never
+resubmits the original command. `unsubscribe { sessionId }` ends that stream
+on the current connection.
+
+The native attachment reconciles this view automatically when taking a snapshot.
+`RemoteClientSession.getHostedInputStatus(messageId)` reads the reconciled view
+and distinguishes an unavailable view, a missing ID, and an available receipt
+with its current queue membership. `RemoteClientSession.getHostedInputReceipt`
+performs an explicit, authorized per-ID query against the original session.
+
 ## Handshake
 
 A client may open with `hello { protocolVersion, piVersion?, extensionVersions?, capabilities? }`.

@@ -11,6 +11,8 @@ public sealed class WindowsCorporateCapture {
     const int MaxRecords = 480, MaxLine = 12288;
     // Each 32,767-code-unit path needs at most 131,068 Base64 UTF-8 bytes.
     const int EmbeddedMaxLine = 270000, EmbeddedMaxBytes = 2 * 1024 * 1024;
+    static readonly Regex EmbeddedLaunch = new Regex(@"\API_EMBEDDED_LAUNCH\t(?:ok|wrong-mode|missing-id|store-busy|watchdog|timeout|permission|unavailable|other)\t[0-9]{1,7}\z", RegexOptions.CultureInvariant);
+    static readonly Regex EmbeddedDrain = new Regex(@"\API_EMBEDDED_DRAIN(?:\t[0-9]{1,5}){3}(?:\t[0-9]{1,7}){2}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedRpc = new Regex(@"\API_EMBEDDED_RPC\t12\t[0-9]{1,12}\.[0-9]{3}\t[0-9]{1,12}\.[0-9]{3}\tms\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedPhases = new Regex(@"\API_EMBEDDED_PHASE_MS(?:\t[0-9]{1,7}){4}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedDriver = new Regex(@"\API_EMBEDDED_DRIVER_MS(?:\t(?:[0-9]{1,6}|[12][0-9]{6}|3[0-5][0-9]{5}|3600000)){24}\z", RegexOptions.CultureInvariant);
@@ -24,6 +26,9 @@ public sealed class WindowsCorporateCapture {
     static readonly Regex Executable = new Regex(@"\A(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x1F\x7F]+\.exe\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     public static bool EmbeddedEnabled(string path) { return Path.GetFileName(path) == "embedded-timeline-live.tsv"; }
+
+    public static string ReadEmbeddedLaunch(string path) { return ReadEmbeddedTiming(path, EmbeddedLaunch); }
+    public static string ReadEmbeddedDrain(string path) { return ReadEmbeddedTiming(path, EmbeddedDrain); }
 
     public static string ReadEmbeddedRpcSummary(string path) {
         return ReadEmbeddedTiming(path, EmbeddedRpc);
@@ -76,7 +81,7 @@ public sealed class WindowsCorporateCapture {
             Regex.IsMatch(fields[4], @"\A(?:-|[0-9]{1,10})\z") && Regex.IsMatch(fields[5], @"\A(?:-|[0-9]{1,20})\z") &&
             fields[6] != "-" && ExecutableField(fields[6]) && ExecutableField(fields[7]);
     }
-    static readonly Regex Operation = new Regex(@"\A(?:npm-(?:candidate|reinstall|upgrade-old|upgrade-new|standalone)|doctor|installed-package-checks|managed-(?:fresh|fallback|cache-switch|cache-populated|approved-cache-empty|approved-cache-populated|startup-(?:subagents|background)|identity-(?:subagents|background))|fresh-(?:prepare|model|fixture-copy|public-tools|receipt|windows-console|windows-refusal)|tool-(?:subagent_spawn|subagent_result|subagent_stop|bg_task_spawn|bg_task_log|write|bash)|assert-(?:spawn|result|long-spawn|worker-model|stop|background|background-log|sandbox-refusal)|reinstall-offline|upgrade-offline|direct-background|auto-(?:harness|standalone)|ordinary-cleanup)\z", RegexOptions.CultureInvariant);
+    static readonly Regex Operation = new Regex(@"\A(?:npm-(?:candidate|reinstall|upgrade-old|upgrade-new|standalone)|candidate-(?:packs|attestation)|doctor|installed-package-checks|managed-(?:fresh|fallback|cache-switch|cache-populated|approved-cache-empty|approved-cache-populated|startup-(?:subagents|background)|identity-(?:subagents|background))|fresh-(?:prepare|model|fixture-copy|public-tools|receipt|windows-console|windows-refusal)|tool-(?:subagent_spawn|subagent_result|subagent_stop|bg_task_spawn|bg_task_log|write|bash)|assert-(?:spawn|result|long-spawn|worker-model|stop|background|background-log|sandbox-refusal)|reinstall-offline|upgrade-offline|direct-(?:background|smoke)|startup-profile-(?:direct|auto|mixed)|auto-(?:harness|standalone)|ordinary-cleanup)\z", RegexOptions.CultureInvariant);
     static readonly Regex Stack = new Regex(@"\b(?:windows-public-tools\.mjs|verify-windows-product\.mjs|status-cli\.mjs|client\.domain\.mjs|stage-local\.domain\.mjs|subagent-console\.ps1):\d{1,6}(?::\d{1,6})?\b", RegexOptions.CultureInvariant);
     static readonly Regex Value = new Regex(@"\A(?:true|false|undefined|null|-?\d{1,9}|completed|tool-result|matching-agent-directory|same-managed-instance|nonempty-instance-id|completed-result|launch-id|stopped-or-cancelled|console-hidden|sandbox-refusal)\z", RegexOptions.CultureInvariant);
     static readonly Regex Exception = new Regex(@"\A(?:Error|AssertionError|TypeError|SyntaxError|RangeError|TimeoutError|AbortError|SystemError)\z", RegexOptions.CultureInvariant);
@@ -130,6 +135,22 @@ public sealed class WindowsCorporateCapture {
             row.Append('\t').Append(JoinMatches(parts[14]));
         }
         return row.ToString();
+    }
+
+    // Publish only stage labels and phases from the protected projection.
+    public static string ReadProductDiagnostic(string path) {
+        if (!File.Exists(path)) return null;
+        string last = null;
+        foreach (string row in File.ReadLines(path)) {
+            if (!row.StartsWith("ordinary-untrusted\t", StringComparison.Ordinal)) continue;
+            string[] fields = row.Split(new[] { '\t' }, 7);
+            if (fields.Length != 7 || fields[2] != "product" || !Operation.IsMatch(fields[4])) continue;
+            string operation = fields[4], phase = fields[5];
+            if (phase == "first-failure") return "stage=" + operation + " phase=" + phase;
+            if (operation != "ordinary-cleanup" && (phase == "start" || phase == "end"))
+                last = "stage=" + operation + " phase=" + phase;
+        }
+        return last;
     }
 
     readonly Stream input;
@@ -191,6 +212,8 @@ public sealed class WindowsCorporateCapture {
                         } else if (!driverCaptured && EmbeddedDriver.IsMatch(text)) {
                             Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             driverCaptured = true;
+                        } else if (EmbeddedLaunch.IsMatch(text) || EmbeddedDrain.IsMatch(text)) {
+                            if (diagnosticLayers.Add(text.Split('\t')[0])) Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                         } else if (EmbeddedProgress.IsMatch(text)) {
                             lastEmbeddedProgress = text;
                         } else if (EmbeddedDiagnostic.IsMatch(text)) {

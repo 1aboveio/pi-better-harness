@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
-import type { CancelRunCommand } from "../protocol.ts";
+import { hasHostedInputDeliveryEvidence, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, HOSTED_INPUT_SNAPSHOT_CAPABILITY, receivedHostedInput,
+  type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputReceipt, type HostedInputSnapshot, type HostedInputType, type RetiredPresentationSnapshot, type RetrievedQueue } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
@@ -31,7 +32,11 @@ export interface ClientSnapshot {
   stats: any;
   activeMessage?: any;
   activeTools?: any[];
+  hostedInputs?: HostedInputSnapshot;
 }
+
+export type HostedInputStatus = { status: "unavailable" | "missing" } |
+  { status: "available"; receipt: HostedInputReceipt; queued: boolean };
 
 export interface RemoteClientSessionOptions {
   initialReconnectTimeoutMs?: number;
@@ -51,6 +56,15 @@ export interface ReplacementRemoteTransport {
 
 class SupersededTransportError extends Error {
   constructor() { super("The remote transport changed during this request. Its outcome is not replayed; check the refreshed remote history."); }
+}
+
+export class CancellationUnconfirmedError extends Error {
+  readonly operation: CancellationIdentity;
+  constructor(operation: CancellationIdentity, cause?: unknown) {
+    super(`Cancellation result pending verification (${operation.action}, operation ${operation.operationId}, target ${operation.expectedRunId}): ${cause ?? "no final receipt"}`);
+    this.name = "CancellationUnconfirmedError";
+    this.operation = operation;
+  }
 }
 
 function upgradeNotice(event: Presentation): RuntimeUpgradeNotice | undefined {
@@ -123,6 +137,10 @@ function validateSnapshot(snapshot: ClientSnapshot): void {
   }
 }
 
+function hostedInputSnapshotRequest(client: DaemonClient): { includeHostedInputs?: true } {
+  return client.server?.capabilities?.includes(HOSTED_INPUT_SNAPSHOT_CAPABILITY) ? { includeHostedInputs: true } : {};
+}
+
 /** The authoritative remote projection. Exported so replay semantics can be tested without faking a daemon. */
 export class RemoteSessionCache {
   snapshot!: ClientSnapshot;
@@ -134,6 +152,8 @@ export class RemoteSessionCache {
   retryAttempt = 0;
   private messageIndex: number | undefined;
   private readonly argumentBuffers = new Map<number, string>();
+  private inputReceipts?: Map<string, HostedInputReceipt>;
+  private queuedInputIds = new Set<string>();
 
   constructor(snapshot: ClientSnapshot) {
     this.replace(snapshot);
@@ -142,6 +162,9 @@ export class RemoteSessionCache {
   replace(snapshot: ClientSnapshot): void {
     validateSnapshot(snapshot);
     this.snapshot = copy(snapshot);
+    const inputs = this.snapshot.hostedInputs;
+    this.inputReceipts = inputs?.status === "available" ? new Map(inputs.receipts.map(receipt => [receipt.messageId, receipt])) : undefined;
+    this.queuedInputIds = new Set(inputs?.status === "available" ? inputs.queuedMessageIds : []);
     sanitizeModels(this.snapshot);
     sanitizeModels(this.snapshot.state);
     const state = this.snapshot.state as Presentation;
@@ -159,6 +182,12 @@ export class RemoteSessionCache {
     this.messageIndex = this.streamingMessage && last >= 0 &&
       JSON.stringify(this.snapshot.messages[last]) === JSON.stringify(this.streamingMessage) ? last : undefined;
     this.argumentBuffers.clear();
+  }
+
+  hostedInputStatus(messageId: string): HostedInputStatus {
+    if (!this.inputReceipts) return { status: "unavailable" };
+    const receipt = this.inputReceipts.get(messageId);
+    return receipt ? { status: "available", receipt: copy(receipt), queued: this.queuedInputIds.has(messageId) } : { status: "missing" };
   }
 
   get state(): Presentation {
@@ -234,6 +263,26 @@ export class RemoteSessionCache {
         this.steering = event.steering;
         this.followUp = event.followUp;
         state.pendingMessageCount = this.steering.length + this.followUp.length;
+        if (event.queuedMessageIds) this.queuedInputIds = new Set(event.queuedMessageIds);
+        break;
+      case "hosted_input_receipt":
+        if (this.inputReceipts) {
+          const receipt = this.inputReceipts.get(event.messageId) ?? receivedHostedInput(event.messageId);
+          const updated: HostedInputReceipt = { ...receipt, ...event.evidence };
+          if (updated.recovery?.status === "pending_verification" && hasHostedInputDeliveryEvidence(updated)) delete updated.recovery;
+          this.inputReceipts.set(event.messageId, updated);
+        }
+        break;
+      case "hosted_input_recovery":
+        if (this.inputReceipts) {
+          const receipt = this.inputReceipts.get(event.messageId) ?? receivedHostedInput(event.messageId);
+          if (event.recovery !== null) receipt.recovery = event.recovery;
+          else if (receipt.recovery?.status === "pending_verification") delete receipt.recovery;
+          this.inputReceipts.set(event.messageId, receipt);
+        }
+        break;
+      case "hosted_input_queued":
+        this.queuedInputIds.add(event.messageId);
         break;
       case "session_info_changed":
         this.snapshot.name = event.name;
@@ -535,7 +584,7 @@ export class RemoteClientSession {
     });
     const detachClose = client.onClose(() => { closed = true; session?.disconnect(client, 0); });
     try {
-      const response = await client.call({ type: "client_snapshot", sessionId });
+      const response = await client.call({ type: "client_snapshot", sessionId, ...hostedInputSnapshotRequest(client) });
       validateSnapshot(response.data);
       if (response.data.sessionId !== sessionId) throw new Error("client_snapshot returned a different session");
       session = new RemoteClientSession(client, response.data, options);
@@ -633,6 +682,16 @@ export class RemoteClientSession {
   getSessionStats(): any { return copy(this.cache.snapshot.stats); }
   getSteeringMessages(): string[] { return [...this.cache.steering]; }
   getFollowUpMessages(): string[] { return [...this.cache.followUp]; }
+  getHostedInputStatus(messageId: string): HostedInputStatus {
+    if (this.detached || this.failed || this.reconciling || this.reconnecting || this.lastSeq < this.subscribedSeq) return { status: "unavailable" };
+    return this.cache.hostedInputStatus(messageId);
+  }
+  async getHostedInputReceipt(messageId: string): Promise<HostedInputReceipt> {
+    if (!this.client.server?.capabilities?.includes(HOSTED_INPUT_RECEIPT_CAPABILITY)) {
+      throw new Error("The connected server does not support hosted input receipts");
+    }
+    return this.request("get_hosted_input_receipt", { messageId });
+  }
   getAllTools(): any[] { return copy(this.cache.snapshot.tools); }
   getActiveToolNames(): string[] { return this.cache.snapshot.tools.map((tool) => tool.name); }
   getToolDefinition(name: string): any { return copy(this.cache.snapshot.tools.find((tool) => tool.name === name)); }
@@ -677,22 +736,32 @@ export class RemoteClientSession {
 
   async prompt(text: string, options: Presentation = {}): Promise<any> {
     if (this.reconnecting && !this.failed && !this.detached && !/^\/(?:better-)?harness-settings(?:\s+remote(?:\s+(?:disconnect|sessions))?)?\s*$/i.test(text)) throw new Error("Remote server upgrade is reconnecting; commands are paused and will not be replayed");
-    if (await this.options.onLocalCommand?.(text)) return "handled";
+    if (!options.retryOnly && await this.options.onLocalCommand?.(text)) return "handled";
     this.assertConnected();
     if (options.tools || options.systemPrompt) return unsupported("Per-prompt local tools/system prompt");
-    const data = await this.request("prompt", { message: text, images: options.images, streamingBehavior: options.streamingBehavior });
+    const data = await this.submitInput("prompt", text, options.images, options, options.streamingBehavior);
     options.preflightResult?.(data?.disposition ?? "started");
     return data?.disposition;
   }
-  async steer(text: string, images?: any[]): Promise<any> { return (await this.request("steer", { message: text, images }))?.disposition; }
-  async followUp(text: string, images?: any[]): Promise<any> { return (await this.request("follow_up", { message: text, images }))?.disposition; }
+  async steer(text: string, images?: any[], identity?: HostedInputIdentity): Promise<any> { return (await this.submitInput("steer", text, images, identity))?.disposition; }
+  async followUp(text: string, images?: any[], identity?: HostedInputIdentity): Promise<any> { return (await this.submitInput("follow_up", text, images, identity))?.disposition; }
+  private async submitInput(type: HostedInputType, message: string, images?: any[], identity?: HostedInputIdentity, streamingBehavior?: string): Promise<any> {
+    const { messageId = identity?.retryOnly ? undefined : randomUUID(), retryOnly, expectedRunId } = identity ?? {};
+    const durable = this.client.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY);
+    try {
+      return await this.request(type, { message, images, streamingBehavior, messageId, retryOnly, expectedRunId });
+    } catch (error) {
+      if (!durable || !messageId) throw error;
+      throw new Error(`${String(error)}. For a lookup-only retry, use the original ${type} request with messageId ${messageId} and retryOnly true on session ${this.sessionId}.`, { cause: error });
+    }
+  }
   async abort(): Promise<void> { await this.cancelRun("abort"); }
   abortBash(): Promise<void> { return this.bashId ? this.cancelFromUi("abort_bash") : Promise.resolve(); }
   abortRetry(): Promise<void> { return this.cancelFromUi("abort_retry"); }
   abortCompaction(): Promise<void> { return this.cancelFromUi("abort_compaction"); }
   private cancelFromUi(action: "abort_bash" | "abort_retry" | "abort_compaction"): Promise<void> {
     // Pi's Escape handlers are synchronous and do not await these methods.
-    const operation = this.cancelRun(action);
+    const operation = this.cancelRun(action).then(() => undefined);
     void operation.catch(error => this.report(error));
     return operation;
   }
@@ -767,16 +836,41 @@ export class RemoteClientSession {
     return new Promise((resolve, reject) => this.idleWaiters.add({ resolve, reject }));
   }
 
-  private async cancelRun(action: CancelRunCommand["action"]): Promise<any> {
+  private async cancelRun(action: CancellationIdentity["action"]): Promise<CancellationReceipt> {
     this.assertConnected();
     const expectedRunId = action === "abort_bash" ? this.bashId : this.cache.snapshot.state.runId;
     if (!expectedRunId) throw new Error("Update the remote server to enable run-scoped cancellation");
-    return this.request("cancel_run", { expectedRunId, action });
+    if (!this.client.server?.capabilities?.includes(HOSTED_CANCELLATION_CAPABILITY)) {
+      throw new Error("Update the remote server to enable hosted cancellation receipts");
+    }
+    const operation = { operationId: randomUUID(), expectedRunId, action };
+    let receipt: CancellationReceipt;
+    try { receipt = await this.requestCancellation(operation, false); }
+    catch (error) { throw new CancellationUnconfirmedError(operation, error); }
+    if (receipt.status === "pending_verification") throw new CancellationUnconfirmedError(operation);
+    if (receipt.status === "rejected") throw new Error(receipt.error);
+    return receipt;
   }
 
-  async clearQueue(options?: { abort?: boolean }): Promise<{ steering: string[]; followUp: string[] }> {
+  readCancellation(operation: CancellationIdentity): Promise<CancellationReceipt> {
+    return this.requestCancellation(operation, true);
+  }
+
+  private async requestCancellation(operation: CancellationIdentity, retryOnly: boolean): Promise<CancellationReceipt> {
+    const receipt: CancellationReceipt | undefined = await this.request("cancel_run", { ...operation, retryOnly });
+    if (!receipt || receipt.sessionId !== this.sessionId || receipt.operationId !== operation.operationId ||
+        receipt.action !== operation.action || receipt.expectedRunId !== operation.expectedRunId ||
+        !["accepted", "terminated", "rejected", "pending_verification"].includes(receipt.status)) {
+      throw new Error("Invalid hosted cancellation receipt");
+    }
+    return receipt;
+  }
+
+  async clearQueue(options?: { abort?: boolean }): Promise<RetrievedQueue> {
     // queue_update owns the cache. A delayed reply may arrive after another run has queued input.
-    return this.cancelRun(options?.abort ? "abort_and_dequeue" : "dequeue");
+    const receipt = await this.cancelRun(options?.abort ? "abort_and_dequeue" : "dequeue");
+    if (!("queue" in receipt) || !receipt.queue) throw new Error("Hosted cancellation receipt is missing its queue result");
+    return receipt.queue;
   }
   async cycleThinkingLevel(): Promise<string | undefined> {
     const result = await this.request("cycle_thinking_level");
@@ -823,6 +917,9 @@ export class RemoteClientSession {
     this.uiContext = undefined;
     this.bindings = {};
     this.rejectIdle(new Error("Remote session detached"));
+    if (hostedInputSnapshotRequest(this.client).includeHostedInputs) {
+      void this.client.call({ type: "unsubscribe", sessionId: this.sessionId }).catch(() => undefined);
+    }
     if (this.controller) {
       this.controller = false;
       void this.client.call({ type: "release_control", sessionId: this.sessionId }).catch(() => undefined);
@@ -862,8 +959,9 @@ export class RemoteClientSession {
   private async request(type: string, payload: Presentation = {}): Promise<any> {
     this.assertConnected();
     const reads = ["client_snapshot", "subscribe", "acquire_control", "get_available_thinking_levels", "get_available_models"];
-    if (this.reconnecting && !reads.includes(type)) throw new Error("Remote server upgrade is reconnecting; commands are disabled until it completes");
-    if (this.reconciling && !reads.includes(type)) throw new Error("Remote snapshot reconciliation is in progress; commands are disabled until it completes");
+    const read = reads.includes(type) || (type === "cancel_run" && payload.retryOnly === true);
+    if (this.reconnecting && !read) throw new Error("Remote server upgrade is reconnecting; commands are disabled until it completes");
+    if (this.reconciling && !read) throw new Error("Remote snapshot reconciliation is in progress; commands are disabled until it completes");
     if (!this.transportReady) throw new Error("Remote server upgrade is reconnecting; requests are paused");
     const client = this.client;
     const epoch = this.transportEpoch;
@@ -878,12 +976,15 @@ export class RemoteClientSession {
     }
   }
   private async resubscribe(): Promise<void> {
-    const response = await this.request("subscribe", { sinceSeq: this.lastSeq });
+    const response = await this.subscribeAfterSnapshot();
     if (response?.truncated || (response?.generation !== undefined && response.generation !== this.generation)) {
       await this.reconcile();
     } else {
       this.trackSubscription(response);
     }
+  }
+  private subscribeAfterSnapshot(): Promise<Presentation | undefined> {
+    return this.request("subscribe", { sinceSeq: this.lastSeq, generation: this.generation });
   }
   private trackSubscription(response: Presentation | undefined): void {
     const seq = response?.lastSeq ?? this.lastSeq;
@@ -954,7 +1055,7 @@ export class RemoteClientSession {
     this.reconciling = (async () => {
       this.cancelLocalDialogs();
       for (let attempt = 0; attempt < 3; attempt++) {
-        const snapshot = await this.request("client_snapshot") as ClientSnapshot;
+        const snapshot = await this.request("client_snapshot", hostedInputSnapshotRequest(this.client)) as ClientSnapshot;
         if (snapshot.sessionId !== this.sessionId) throw new Error("client_snapshot returned a different session");
         this.assertConnected();
         this.cache.replace(snapshot);
@@ -962,7 +1063,7 @@ export class RemoteClientSession {
         this.buffered = this.buffered.filter((envelope) =>
           (envelope.generation === undefined || envelope.generation === this.generation) &&
           typeof envelope.seq === "number" && envelope.seq > this.lastSeq);
-        const replay = await this.request("subscribe", { sinceSeq: this.lastSeq });
+        const replay = await this.subscribeAfterSnapshot();
         if (replay?.truncated || (replay?.generation !== undefined && replay.generation !== this.generation)) continue;
         this.trackSubscription(replay);
         if (this.controller) {
@@ -995,10 +1096,17 @@ export class RemoteClientSession {
     }
     this.presentationRefresh = (async () => {
       const previous = this.cache.snapshot;
-      const snapshot = await this.request("client_snapshot") as ClientSnapshot;
+      const snapshot = await this.request("client_snapshot", { presentationRefresh: true }) as ClientSnapshot | RetiredPresentationSnapshot;
+      if (this.detached || this.failed || this.reconciling || this.cache.snapshot !== previous) return;
+      if (snapshot && "snapshotStatus" in snapshot) {
+        if (snapshot.snapshotStatus !== "retired" || typeof snapshot.replacementReady !== "boolean") throw new Error("Invalid presentation snapshot response");
+        // A live replacement is ready for a fresh snapshot. During a close, the
+        // next generation event can trigger reconciliation after re-subscription.
+        if (snapshot.replacementReady) await this.reconcile();
+        return;
+      }
       validateSnapshot(snapshot);
       if (snapshot.sessionId !== this.sessionId) throw new Error("client_snapshot returned a different session");
-      if (this.detached || this.failed || this.reconciling || this.cache.snapshot !== previous) return;
       if (snapshot.generation !== this.generation) { await this.reconcile(); return; }
       // Keep the live message/lifecycle cursor: this request may cover later events
       // still in transit. Only replace presentation data omitted by native events.

@@ -105,12 +105,15 @@ jobs:
         run: node scripts/ci-changed-areas.mjs
 
   runtime-lifecycle:
+    name: runtime-lifecycle (${{ matrix.shard }})
     needs: changes
     if: ${{ !cancelled() && !inputs.windows_corporate && (needs.changes.result != 'success' || needs.changes.outputs.runtime_lifecycle != 'docs-only') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      verified: ${{ steps.verify.outputs.verified }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [lifecycle, kv-structure, kv-completions, kv-responses]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,30 +122,42 @@ jobs:
         with:
           node-version: 24.14.1
           cache: npm
+      - name: Install locked dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
       - name: Check runtime entry point coverage
         run: |
           evidence="$RUNNER_TEMP/runtime-lifecycle"
           mkdir -p "$evidence"
           node scripts/performance/runtime-inventory.mjs 2>&1 | tee "$evidence/inventory.log"
         shell: bash
-      - name: Install locked dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
-        timeout-minutes: 3
+      - name: Stage and verify pinned offline KV assets
+        if: matrix.shard == 'kv-completions' || matrix.shard == 'kv-responses'
+        env:
+          PI_KV_CACHE: ${{ runner.temp }}/runtime-kv-cache
+        run: |
+          node scripts/performance/kv-engine.mjs --setup "$PI_KV_CACHE" | tee "$RUNNER_TEMP/runtime-lifecycle/kv-setup.json"
+        shell: bash
+        timeout-minutes: 2
       - name: Run common runtime lifecycle and resource checks
         timeout-minutes: 2
-        run: node scripts/performance/run-runtime-lifecycle.mjs "$RUNNER_TEMP/runtime-lifecycle"
-      - name: Verify complete measurements for this candidate
-        id: verify
-        run: |
-          node scripts/performance/runtime-report.mjs validate "$RUNNER_TEMP/runtime-lifecycle/report.json" \
-            scripts/performance/runtime-pr-cases.json "$GITHUB_SHA"
-          echo 'verified=true' >> "$GITHUB_OUTPUT"
+        env:
+          RUNTIME_SHARD: ${{ matrix.shard }}
+          PI_KV_CACHE: ${{ runner.temp }}/runtime-kv-cache
+        run: node scripts/performance/run-runtime-lifecycle.mjs "$RUNNER_TEMP/runtime-lifecycle" --shard "$RUNTIME_SHARD"
       - name: Upload runtime lifecycle evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: runtime-lifecycle
-          path: ${{ runner.temp }}/runtime-lifecycle
+          name: runtime-lifecycle-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/runtime-lifecycle/report.json
+            ${{ runner.temp }}/runtime-lifecycle/inventory.log
+            ${{ runner.temp }}/runtime-lifecycle/kv-setup.json
+            ${{ runner.temp }}/runtime-lifecycle/*/measurement.json
+            ${{ runner.temp }}/runtime-lifecycle/*/workload.log
+            ${{ runner.temp }}/runtime-lifecycle/*/*/report.json
+            ${{ runner.temp }}/runtime-lifecycle/*/*/llama-server.log
           if-no-files-found: error
   # On macOS, the combined lanes below own these measurements when sandbox
   # checks are also selected. Resource-only changes keep their own jobs.
@@ -347,6 +362,11 @@ jobs:
       - name: SSH extension Windows integration and packaging
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test -w pi-better-ssh
+
+      - name: Verify Windows diagnostic redaction and capture limits
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: powershell
+        run: ./scripts/fixtures/windows-corporate-capture.test.ps1
 
       - name: Windows process unit and integration checks
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -1137,16 +1157,30 @@ jobs:
         if: always()
         with:
           persist-credentials: false
-          sparse-checkout: /scripts/performance/runtime-report.mjs
+          sparse-checkout: |
+            /scripts/performance/runtime-report.mjs
+            /scripts/performance/runtime-kv-report.mjs
+            /scripts/performance/runtime-test-cases.mjs
+            /scripts/performance/runtime-pr-cases.json
+            /scripts/performance/kv-measurement.mjs
+            /scripts/performance/kv-engine.mjs
+            /scripts/performance/kv-prefix.mjs
           sparse-checkout-cone-mode: false
+      - name: Download runtime evidence from each shard
+        if: always() && needs.changes.outputs.runtime_lifecycle == 'run' && needs.runtime-lifecycle.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runtime-lifecycle-*
+          path: ${{ runner.temp }}/runtime-evidence
       - name: Require common runtime lifecycle evidence
         if: always()
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUNTIME_SELECTION: ${{ needs.changes.outputs.runtime_lifecycle }}
           RUNTIME_RESULT: ${{ needs.runtime-lifecycle.result }}
-          RUNTIME_VERIFIED: ${{ needs.runtime-lifecycle.outputs.verified }}
-        run: node scripts/performance/runtime-report.mjs require-job
+        run: |
+          node scripts/performance/runtime-report.mjs require-job "$RUNNER_TEMP/runtime-evidence" \
+            scripts/performance/runtime-pr-cases.json "$GITHUB_SHA"
 
   # Use five macOS runners when both areas are selected. Keep suites on each
   # runner sequential, including when an earlier suite failed.
@@ -1201,21 +1235,21 @@ jobs:
         if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
         with:
           node-version: 24
-      - name: Accept checkout recovery and SDK tool permissions under macOS Seatbelt
+      # The SDK read worker must answer within its normal watchdog window.
+      # Keep checkout recovery off this runner while the SDK starts up.
+      - name: Verify SDK tool permissions under macOS Seatbelt
+        if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
+        env:
+          PI_TEST_SUPERVISOR_WORK_LOG: "1"
+        run: |
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern='sandbox tool loading and use permissions' \
+            packages/pi-better-subagents/tests/continuation.test.mjs
+      - name: Verify checkout recovery under macOS Seatbelt
         if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
         run: |
-          # Both suites own their fixture directories and run in separate processes.
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
-            packages/pi-better-subagents/tests/isolated-workspace.test.mjs &
-          checkout=$!
-          PI_TEST_SUPERVISOR_WORK_LOG=1 node --import tsx --import ./scripts/isolate-registry.mjs --test \
-            --test-name-pattern='sandbox tool loading and use permissions' \
-            packages/pi-better-subagents/tests/continuation.test.mjs &
-          permissions=$!
-          status=0
-          wait "$checkout" || status=$?
-          wait "$permissions" || status=$?
-          exit "$status"
+            packages/pi-better-subagents/tests/isolated-workspace.test.mjs
 
   # Each measurement gets a fresh runner and completes before any Seatbelt
   # tests start. Resource failures stay visible in the job result. The

@@ -12,7 +12,7 @@ import { ConnectionControl } from "./control.ts";
 import { checkHello, SERVER_VERSION } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
 import { MoveService } from "./move/service.ts";
-import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type MoveCommand, type ServerMessage } from "./protocol.ts";
+import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, isHostedInputType, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type HostedInputCommand, type MoveCommand, type RetiredPresentationSnapshot, type ServerMessage } from "./protocol.ts";
 import { SessionRegistry, type SessionRegistryOptions } from "./registry.ts";
 import { NativeClientHost, NATIVE_HOST_COMMANDS } from "./remote-client/host.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, validateDaemonOwnerIdentity } from "./daemon-owner.ts";
@@ -20,7 +20,7 @@ import { readOwnBuild, readStagedRuntime } from "./startup/artifact.ts";
 import { canonicalStateDir, commitActivationStop, compatibleUpgrade, hasActivationReservations, readActivationJournal } from "./startup/activation.ts";
 import { admitDaemonStartup, checkStartupAdmission, startupIntentFromEnv } from "./startup/admission.ts";
 import type { IdleSessionsLease, UpgradeRequest } from "./startup/managed-types.ts";
-import { HostedSession } from "./hosted-session.ts";
+import { HostedSession, RetiredSnapshotError } from "./hosted-session.ts";
 import { readLifecycleConfig, type LifecycleConfig } from "./lifecycle-config.ts";
 import { runtimeRoot, verifyWindowsRuntimeState } from "./runtime/root.ts";
 import { startTaskExpiry } from "./runtime/task-expiry.ts";
@@ -212,7 +212,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       }
       return workModel;
     };
-    registry = new SessionRegistry({ serverDir, sessionOptions: options.sessionOptions, eventLog: options.eventLog, log, sessionIdleMs: config.sessionIdleMs, now, workClient: () => createLocalWorkClient(work(), realpathSync(getAgentDir())) });
+    let draining = false;
+    registry = new SessionRegistry({ serverDir, sessionOptions: options.sessionOptions, eventLog: options.eventLog, log, sessionIdleMs: config.sessionIdleMs, now, canDispatchInput: () => !draining, workClient: () => createLocalWorkClient(work(), realpathSync(getAgentDir())) });
     await registry.resumeAll();
     const nativeHost = new NativeClientHost(registry);
     // Structural port permits independent integration with the shared maintenance owner.
@@ -319,7 +320,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }));
     options.rpcEvidence?.bind(() => ({ lanes: controlStore.budget.metrics().lanes,
       read: workModel?.metrics().executor, observation: workModel?.observation().status }));
-    let draining = false;
     let idleStopping = false;
     let idleEvidence: unknown;
     const runtimeClients = new Map<Socket, string>();
@@ -392,6 +392,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
         const markSnapshotErrorSent = type === "runtime_get_snapshot" ? markReplySent : undefined;
         const reply = (message: Record<string, unknown>): void => send({ ...(id !== undefined ? { id } : {}), type: "response", command: type, success: true, ...message } as ServerMessage);
         let releaseSessionOperation: (() => void) | undefined;
+        let addressedHostedSessionId: string | undefined;
+        let observingHostedSession = false;
         if (draining) {
           send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"), markSnapshotErrorSent);
           return;
@@ -420,7 +422,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           if (type === "hello") {
-            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, restartBuildId, runtimeLifecycle: true, agentDir });
+            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, restartBuildId, runtimeLifecycle: true, agentDir, durableHostedInputs: true });
             if (verdict.ok) {
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
@@ -699,7 +701,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return reply({ data: { status: "deferred", operationId: command.operationId, reason: "Waiting for accepted runtime work and idle sessions" } });
           }
           if (NATIVE_HOST_COMMANDS.has(type)) return reply({ data: await nativeHost.handle(command) });
-          if ((sessionMaintenance?.busy || nativeHost.busy) && !["list_sessions", "client_snapshot", "subscribe", "acquire_control", "release_control", "extension_ui_response"].includes(type)) {
+          if ((sessionMaintenance?.busy || nativeHost.busy) && !["list_sessions", "client_snapshot", "subscribe", "unsubscribe", "acquire_control", "release_control", "extension_ui_response"].includes(type)) {
             send(failure(id, type, "Remote extensions are being updated; retry after installation finishes"));
             return;
           }
@@ -752,15 +754,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             send(failure(id, type, "sessionId is required"));
             return;
           }
+          if (type === "get_hosted_input_receipt") {
+            return reply({ sessionId, data: registry.getHostedInputReceipt(sessionId, command.messageId) });
+          }
+          if (type === "unsubscribe") {
+            control.unsubscribe(sessionId);
+            return reply({ sessionId });
+          }
           const blocked = registry.ownership.blockedReason(sessionId);
           if (blocked) {
             send(failure(id, type, blocked, sessionId));
             return;
           }
           const hosted = registry.get(sessionId);
-          if (hosted && CONTROL_COMMANDS.has(type)) return control.handle(command, hosted);
+          const presentationRefresh = type === "client_snapshot" && command.presentationRefresh === true && command.includeHostedInputs !== true;
+          observingHostedSession = hosted !== undefined && !hosted.isDisposed &&
+            ["client_snapshot", "subscribe", "acquire_control", "get_available_thinking_levels", "get_available_models"].includes(type);
+          if (hosted && !hosted.isDisposed && CONTROL_COMMANDS.has(type)) {
+            return control.handle(command, hosted);
+          }
           if (!hosted) {
             const reason = registry.resumeError(sessionId);
+            if (presentationRefresh && !reason && registry.entry(sessionId)) {
+              return reply({ sessionId, data: { snapshotStatus: "retired", replacementReady: false } satisfies RetiredPresentationSnapshot });
+            }
             send(failure(id, type, reason ? `Session ${sessionId} failed to resume: ${reason}` : `Session not open: ${sessionId}`, sessionId));
             return;
           }
@@ -794,15 +811,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           if (type === "client_snapshot") {
             if (socket.destroyed) return;
-            const data = await new Promise<unknown>((resolve, reject) => {
-              const closed = () => reject(new Error('Read caller disconnected'));
-              socket.once('close', closed);
-              void hosted.clientSnapshot().then(resolve, reject).finally(() => socket.off('close', closed));
-            });
+            const ownership = registry.ownership.peek(sessionId);
+            let data: Record<string, unknown> | undefined;
+            try {
+              data = await new Promise<Record<string, unknown>>((resolve, reject) => {
+                const closed = () => reject(new Error('Read caller disconnected'));
+                socket.once('close', closed);
+                void hosted.clientSnapshot(command.includeHostedInputs === true).then(resolve, reject).finally(() => socket.off('close', closed));
+              });
+            } catch (error) {
+              if (!(error instanceof RetiredSnapshotError)) throw error;
+            }
+            if (!registry.entry(sessionId) || registry.ownership.peek(sessionId) !== ownership) {
+              throw new Error("Session snapshot access was revoked");
+            }
+            const current = registry.get(sessionId);
+            if (!data || current !== hosted || hosted.isDisposed) {
+              if (!presentationRefresh) throw new RetiredSnapshotError();
+              return reply({ sessionId, data: { snapshotStatus: "retired", replacementReady: Boolean(current && !current.isDisposed) } satisfies RetiredPresentationSnapshot });
+            }
             return reply({ sessionId, data });
           }
           const { sessionId: _addressed, ...rpc } = command;
-          const response = await hosted.handle(rpc as RpcCommand | CancelRunCommand);
+          if (isHostedInputType(type) || type === "cancel_run") addressedHostedSessionId = sessionId;
+          const response = await hosted.handle(rpc as RpcCommand | CancelRunCommand | HostedInputCommand);
           send({ ...response, sessionId } as ServerMessage);
         } catch (error) {
           evidenceFailed = true;
@@ -816,8 +848,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           inFlight--;
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
-          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello") {
-            if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
+          if (observingHostedSession) {
+            zeroSince = undefined;
+            hostedUsed = true;
+          } else if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello" && type !== "get_hosted_input_receipt" && type !== "client_snapshot" && type !== "subscribe" && type !== "unsubscribe") {
+            const activeTarget = addressedHostedSessionId && registry.get(addressedHostedSessionId) && !registry.ownership.blockedReason(addressedHostedSessionId);
+            if (activeTarget || registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();
           }
         }

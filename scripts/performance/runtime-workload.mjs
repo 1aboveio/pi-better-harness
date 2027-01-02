@@ -1,11 +1,13 @@
 import { ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bootstrapHeartbeat } from "../../packages/pi-better-server/test/support/bootstrap-heartbeat.mjs";
-import { runtimeTestCases, runtimeTestPattern } from "./runtime-test-cases.mjs";
+import { runtimeBackgroundScales, runtimeKvProviders, runtimePolicyPlan, runtimeTestCases, runtimeTestPattern } from "./runtime-test-cases.mjs";
+import { validateKvReport } from "./runtime-kv-report.mjs";
 
 const [id, fault = "none", seed = ""] = process.argv.slice(2);
 const send = (type, data) => process.stdout.write(`@runtime ${JSON.stringify({ type, data })}\n`);
@@ -23,13 +25,14 @@ ChildProcess.prototype.spawn = function (...args) {
   return originalSpawn.apply(this, args);
 };
 
-async function runNamedTests(file, names) {
+async function runNamedTests(files, names) {
   const outstanding = new Set(names);
   const passed = [];
   const failures = [];
-  trace("load-tests", { file });
+  files = [files].flat();
+  trace("load-tests", { files });
   const pattern = new RegExp(runtimeTestPattern(names));
-  const stream = run({ files: [fileURLToPath(new URL(file, import.meta.url))], isolation: "none", testNamePatterns: [pattern] });
+  const stream = run({ files: files.map(file => fileURLToPath(new URL(file, import.meta.url))), isolation: "none", testNamePatterns: [pattern] });
   for await (const event of stream) {
     const { type, data } = event;
     if (type === "test:start") trace("test-started", { name: data.name });
@@ -53,16 +56,16 @@ async function runPolicy() {
   const project = fileURLToPath(new URL("../../packages/pi-better-background-tasks", import.meta.url));
   const report = join(tmpdir(), "policy-vitest.json");
   const cli = fileURLToPath(new URL("../../node_modules/vitest/vitest.mjs", import.meta.url));
-  trace("policy-replay-restrict-restore", { grants: [1, 16], expectedRevocationOnTighten: true, expectedReplayPublications: 1 });
+  const { passes, ...plan } = runtimePolicyPlan;
+  trace("policy-replay-restrict-restore", plan);
   const child = spawn(process.execPath, [cli, "run", "src/managed-client.policy-watch.test.ts", "--reporter=json", `--outputFile=${report}`],
     { cwd: project, stdio: "inherit" });
   const status = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
-  const { readFileSync } = await import("node:fs");
   const result = JSON.parse(readFileSync(report, "utf8"));
-  if (status !== 0 || result.numPassedTests !== 5 || result.numTotalTests !== 5) {
+  if (status !== 0 || result.numPassedTests !== passes || result.numTotalTests !== passes) {
     throw new Error(`Policy fixture did not pass all five cases: ${JSON.stringify(result.testResults).slice(0, 5000)}`);
   }
-  return { passed: result.numPassedTests, grants: [1, 16] };
+  return { passed: result.numPassedTests, grants: plan.grants };
 }
 
 try {
@@ -76,13 +79,20 @@ try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
     throw new Error("Stall outlasted watchdog");
   }
-  if (id === "background-1" || id === "background-16") {
+  if (Object.hasOwn(runtimeBackgroundScales, id)) {
     const { backgroundPublication } = await import("./fixtures/background-publication.ts");
-    measurements = await backgroundPublication(join(tmpdir(), "publication"), id === "background-1" ? 1 : 16,
-      id === "background-1" ? 0 : 1000, trace, fault, seed ? Number(seed) : undefined);
+    const { unrelated, history } = runtimeBackgroundScales[id];
+    measurements = await backgroundPublication(join(tmpdir(), "publication"), unrelated, history, trace, fault, seed ? Number(seed) : undefined);
   } else if (id === "policy-grants") measurements = await runPolicy();
   else if (Object.hasOwn(runtimeTestCases, id)) measurements = await runNamedTests(...runtimeTestCases[id]);
   else throw new Error(`Unknown runtime workload: ${id}`);
+  if (Object.hasOwn(runtimeKvProviders, id)) {
+    const provider = runtimeKvProviders[id];
+    trace("validate-kv", { provider });
+    const kv = JSON.parse(readFileSync(join(process.env.PI_KV_REPORT_DIR, provider, "report.json"), "utf8"));
+    validateKvReport(kv, provider, process.env.PI_KV_CANDIDATE, process.platform, process.arch);
+    measurements.kv = kv;
+  }
   send("result", { measurements });
 } catch (error) {
   send("result", { failure: { step: phase, error: String(error.stack ?? error) } });

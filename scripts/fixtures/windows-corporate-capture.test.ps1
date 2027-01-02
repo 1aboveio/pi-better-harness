@@ -44,6 +44,36 @@ try {
     }
     'Verified assertion, bounds, redaction, in-flight operation, cleanup failure and unavailable capture.'
     $private = New-Item -ItemType Directory -Path (Join-Path $directory 'protected')
+    $direct = Join-Path $private.FullName 'embedded-timeline-live.tsv'
+    $directTrace = @"
+import { corporateTimeline } from '$module';
+const record = corporateTimeline('product', true);
+record('direct-smoke', () => {});
+try {
+  record('startup-profile-mixed', () => { throw Error('PRIVATE_PATH'); });
+} catch { process.exitCode = 1; }
+try {
+  record('ordinary-cleanup', () => { throw Error('CLEANUP_SECRET'); });
+} catch { process.exitCode = 1; }
+"@
+    $directRows = & node --input-type=module -e $directTrace
+    if ($LASTEXITCODE -ne 1) { throw 'Expected the injected installed Direct check to fail.' }
+    $invalid = "PI_CORPORATE`tproduct`t12`tPRIVATE_PATH`tstart`t0`n"
+    $rawDirect = $invalid + ($directRows -join "`n") + "`n"
+    $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($rawDirect)), $direct)
+    if (!$capture.Finish(3000) -or
+        [WindowsCorporateCapture]::ReadProductDiagnostic($direct) -cne 'stage=startup-profile-mixed phase=first-failure' -or
+        [IO.File]::ReadAllText($direct) -match 'PRIVATE_PATH|CLEANUP_SECRET') {
+        throw 'Installed Direct diagnostics must identify the first failing stage and redact ordinary output.'
+    }
+    Remove-Item -LiteralPath $direct
+    $incomplete = "PI_CORPORATE`tproduct`t1`tdirect-smoke`tstart`t0`nPI_CORPORATE`tproduct`t2`tordinary-cleanup`tend`t12`n"
+    $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($incomplete)), $direct)
+    if (!$capture.Finish(3000) -or [WindowsCorporateCapture]::ReadProductDiagnostic($direct) -cne 'stage=direct-smoke phase=start') {
+        throw 'An interrupted installed Direct check must retain its stage through cleanup.'
+    }
+    Remove-Item -LiteralPath $direct
+    'Verified installed Direct first failure, interrupted stage and redaction through the protected collector.'
     $ordinary = New-Item -ItemType Directory -Path (Join-Path $directory 'ordinary')
     $expected = 'C:\fixture\node.exe'
     $actual = 'D:\' + ('long-path\' * 1000) + 'node.exe'
@@ -73,7 +103,10 @@ try {
     $diagnosticModule = [Uri]::new((Join-Path $PSScriptRoot '../../packages/pi-better-server/test/support/installed-embedded-stages.mjs')).AbsoluteUri
     $completion = @"
 import { publishWindowsEmbeddedSummary } from '$module';
-import { embeddedFailureKind, writeEmbeddedDiagnostic } from '$diagnosticModule';
+import { embeddedFailureKind, writeEmbeddedDiagnostic, backgroundLaunchKind } from '$diagnosticModule';
+const launch = backgroundLaunchKind({ isError: true, result: { content: [{ text: 'PRIVATE_PATH store-busy' }] } });
+console.log(['PI_EMBEDDED_LAUNCH', launch, 234].join('\t'));
+console.log(['PI_EMBEDDED_DRAIN', 3, 1, 1, 123, 456].join('\t'));
 const workerTimeout = { code: 'EMBEDDED_WORKER_TIMEOUT', stack: 'PRIVATE_PATH', message: 'PRIVATE_PATH' };
 writeEmbeddedDiagnostic('driver', 'startup', 'progress');
 writeEmbeddedDiagnostic('driver', 'ordinary-subagent-admission', 'progress');
@@ -100,7 +133,10 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
         "$driver`tPRIVATE_PATH`n" + ($driver -replace "`t24$", "`t3600001") + "`n" +
         "PI_EMBEDDED_DIAGNOSTIC`tdriver`tPRIVATE_PATH`tassertion`t12`t4`t0`n" +
         "PI_EMBEDDED_DIAGNOSTIC`tcleanup`tnamespace-cleanup`tassertion`t123`t4`t0`tPRIVATE_PATH`n" +
-        "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") + "`n$line"
+        "PI_EMBEDDED_LAUNCH`tPRIVATE_PATH`t100`nPI_EMBEDDED_DRAIN`t0`t1`t0`t1`t1`tPRIVATE_PATH`n" +
+        "PI_EMBEDDED_DRAIN`t1`t0`t0`t-1`t2`nPI_EMBEDDED_LAUNCH`tok`t12345678`n" +
+        "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") +
+        "`nPI_EMBEDDED_LAUNCH`tok`t1`nPI_EMBEDDED_DRAIN`t1`t0`t0`t1`t1`n$line"
     [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $maxActual)
     $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
     $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($raw)), $live)
@@ -123,6 +159,9 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
             [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $maxActual) { throw 'Embedded capture lost the exact multibyte path pair.' }
     }
     $summary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($live)
+    if ([WindowsCorporateCapture]::ReadEmbeddedLaunch($live) -cne "PI_EMBEDDED_LAUNCH`tstore-busy`t234" -or
+        [WindowsCorporateCapture]::ReadEmbeddedDrain($live) -cne "PI_EMBEDDED_DRAIN`t3`t1`t1`t123`t456" -or
+        @(Select-String -LiteralPath $live -Pattern 'PI_EMBEDDED_(LAUNCH|DRAIN)').Count -ne 2) { throw 'Expected only the first valid launch and drain summaries.' }
     if ([WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($live) -cne "PI_EMBEDDED_PHASE_MS`t100`t200`t300`t400") { throw 'Hosted phase durations did not match.' }
     if ([WindowsCorporateCapture]::ReadEmbeddedDriverSummary($live) -cne $driver -or
         @(Select-String -LiteralPath $live -SimpleMatch 'PI_EMBEDDED_DRIVER_MS').Count -ne 1) { throw 'Hosted driver durations did not match.' }

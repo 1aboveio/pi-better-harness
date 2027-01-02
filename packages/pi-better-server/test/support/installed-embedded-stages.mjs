@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, relative, sep, win32 } from "node:path";
 
 export function attestInstalledPackages(npm, generation, integrity, { hidden = false, goalPermissionSha256, goalTarball } = {}) {
@@ -82,6 +83,22 @@ export function embeddedInvocation({ scenario, hostedCheck, nextPacks, evidence,
 
 // These are fixture watchdogs. Startup latencies are separate evidence.
 export const foregroundReadyMs = 180_000;
+
+// Public CI gets a fixed category only. Tool errors can contain local paths or user input.
+export function backgroundLaunchKind(reply) {
+  if (reply?.isError === false) {
+    if (reply.result?.details?.executionMode !== "embedded") return "wrong-mode";
+    return reply.result.details.id ? "ok" : "missing-id";
+  }
+  const text = reply?.result?.content?.[0]?.text;
+  if (typeof text !== "string") return "other";
+  if (/store-busy|another process is writing|database is locked/i.test(text)) return "store-busy";
+  if (/watchdog|worker unresponsive/i.test(text)) return "watchdog";
+  if (/timeout|timed out|deadline exceeded/i.test(text)) return "timeout";
+  if (/permission|denied|EACCES|EPERM/i.test(text)) return "permission";
+  if (/unavailable|not ready/i.test(text)) return "unavailable";
+  return "other";
+}
 
 export function embeddedFailureKind(error) {
   switch (error?.code) {
@@ -208,6 +225,26 @@ export function windowsProcessSampler(launch = args => {
     },
     close,
   };
+}
+
+export async function waitForDetachedExit(initial, { timeoutMs, gone, sample, now = () => performance.now(), pause = delay }) {
+  const deadline = now() + timeoutMs;
+  // A runner can start another helper after the pre-release inventory. Probe
+  // known PIDs cheaply, then require a fresh empty inventory within one budget.
+  let pending = initial;
+  while (now() < deadline) {
+    if (pending.every(row => gone(row.ProcessId))) {
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      const current = await sample(Math.ceil(remaining));
+      if (now() >= deadline) break;
+      pending = current.owned;
+      if (pending.length === 0) return current;
+    }
+    const remaining = deadline - now();
+    if (remaining > 0) await pause(Math.min(30, remaining));
+  }
+  throw Object.assign(new Error("Detached Background runner did not release its generation"), { code: "ETIMEDOUT" });
 }
 
 export function ownedProcessLedger() {

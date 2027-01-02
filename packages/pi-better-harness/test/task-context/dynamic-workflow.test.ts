@@ -257,15 +257,19 @@ test("the command scopes instructions to the current Goal and continues its boun
   const goal = createGoalSnapshot(report.objective);
   h.setGoal(goal);
   await h.start("Do the interviews in parallel");
-  assert.ok(h.messages.at(-1).content.includes(goal.objective));
-  assert.match(h.messages.at(-1).content, /Do the interviews in parallel/);
-  assert.match(h.messages.at(-1).content, /\/goal <objective>/);
+  assert.ok(h.messages.at(-1).includes(goal.objective));
+  assert.match(h.messages.at(-1), /Do the interviews in parallel/);
+  assert.doesNotMatch(h.messages.at(-1), /\/goal <objective>/);
+  const options = { sections: {} as Record<string, string> };
+  const result = h.hooks.get("before_agent_start")({ systemPrompt: "Base", systemPromptOptions: options }, h.ctx);
+  assert.match(options.sections.dynamic_workflow!, /\/goal <objective>/);
+  assert.equal(result?.systemPrompt, undefined);
 
   const accepted = await h.run({ action: "define", definition: report });
   assert.equal(accepted.goalId, goal.goalId);
   const before = h.entries.length;
   await h.start();
-  assert.match(h.messages.at(-1).content, /Continue the current dynamic workflow/);
+  assert.match(h.messages.at(-1), /Continue the current dynamic workflow/);
   assert.equal(h.entries.length, before);
 });
 
@@ -321,7 +325,7 @@ test("a workflow uses the saved refinement of its bound Goal", async t => {
   requestTaskContext(h.pi, "start", goal);
   await h.call("update_todo", { goal: { objective: report.objective } });
   await h.start();
-  assert.ok(h.messages.at(-1).content.includes(report.objective));
+  assert.ok(h.messages.at(-1).includes(report.objective));
   const accepted = await h.run({ action: "define", definition: report });
   assert.equal(accepted.goalId, goal.goalId);
 });

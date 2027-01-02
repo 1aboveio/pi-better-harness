@@ -9,6 +9,10 @@ import { assertManagedSubagentNode } from "./managed-node-version.mjs";
 assertManagedSubagentNode();
 if (!process.env.PI_MANAGED_SUBAGENT)
     throw new Error("Managed worker has no admitted launch intent");
+const launch = JSON.parse(process.env.PI_MANAGED_SUBAGENT);
+// Only this process passed bootstrap. Child processes do not inherit the marker.
+if (launch.shared === undefined)
+    globalThis[Symbol.for("pi-better-subagents.managed-worker.v1")] = true;
 const mainPath = admittedSdkMain ?? join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "main.js");
 const { main } = await import(pathToFileURL(mainPath).href);
 await main(process.argv.slice(2), { extensionFactories: [{ name: SUPERVISOR_PREFLIGHT_NAME, factory: preflight }] });

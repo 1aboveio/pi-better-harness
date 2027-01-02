@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { checkRuntimeInventory } from "./performance/runtime-inventory.mjs";
+import { DefaultPackageManager } from "@earendil-works/pi-coding-agent";
+import { checkRuntimeInventory, discoverRuntimeEntries } from "./performance/runtime-inventory.mjs";
 import { requireRuntimeJob, validateRuntimeReport } from "./performance/runtime-report.mjs";
 
 function fixture(t) {
@@ -20,14 +21,164 @@ test("new workspace extension and worker must be named before inventory can pass
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
   writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", pi: { extensions: ["lifecycle.ts"] } }));
-  writeFileSync(join(workspace, "lifecycle.ts"), 'import { Worker } from "node:worker_threads";\nexport default () => new Worker(new URL("./job.mjs", import.meta.url));\n');
+  writeFileSync(join(workspace, "lifecycle.ts"), `
+    import { Worker as Thread } from "node:worker_threads";
+    import * as children from "node:child_process";
+    import { fileURLToPath } from "node:url";
+    const child = new URL(
+      "./child.mjs", import.meta.url,
+    );
+    export default () => {
+      new Thread(
+        new URL("./job.mjs", import.meta.url),
+      );
+      children.fork(
+        fileURLToPath(child), [],
+      );
+    };
+    // new Worker(new URL("./comment.mjs", import.meta.url));
+  `);
   writeFileSync(join(workspace, "job.mjs"), 'export {};\n');
+  writeFileSync(join(workspace, "child.mjs"), 'export {};\n');
   const manifest = { cases: [{ id: "lifecycle" }], coveredEntries: {}, exemptions: [] };
   assert.throws(() => checkRuntimeInventory(root, manifest), {
-    message: /Uncovered runtime entry: extension:packages\/fixture\/lifecycle\.ts\nUncovered runtime entry: worker:packages\/fixture\/job\.mjs/,
+    message: /Uncovered runtime entry: extension:packages\/fixture\/lifecycle\.ts\nUncovered runtime entry: worker:packages\/fixture\/child\.mjs\nUncovered runtime entry: worker:packages\/fixture\/job\.mjs/,
   });
-  manifest.coveredEntries.lifecycle = ["extension:packages/fixture/lifecycle.ts", "worker:packages/fixture/job.mjs"];
+  manifest.coveredEntries.lifecycle = ["extension:packages/fixture/lifecycle.ts", "worker:packages/fixture/child.mjs", "worker:packages/fixture/job.mjs"];
+  assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: 3, covered: 3 });
+});
+
+for (const { name, path, declaration, entry, launch } of [
+  { name: "bin", path: "scripts/cli.mjs", declaration: { bin: "./scripts/cli.mjs" },
+    entry: "bin:fixture:fixture:packages/fixture/scripts/cli.mjs",
+    launch: 'import { Worker } from "node:worker_threads"; new Worker(new URL("../index-job.mjs", import.meta.url));' },
+  { name: "extension", path: "generated/ext.mjs", declaration: { pi: { extensions: ["./generated/ext.mjs"] } },
+    entry: "extension:packages/fixture/generated/ext.mjs",
+    launch: 'import { fork } from "node:child_process"; fork(\nnew URL("../index-job.mjs", import.meta.url));' },
+]) test(`declared ${name} exposes workers even in a skipped directory`, t => {
+  const root = fixture(t);
+  const workspace = join(root, "packages", "fixture");
+  mkdirSync(join(workspace, path, ".."), { recursive: true });
+  mkdirSync(join(workspace, "scripts"), { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", ...declaration }));
+  writeFileSync(join(workspace, path), launch);
+  writeFileSync(join(workspace, "index-job.mjs"), "export {};\n");
+  writeFileSync(join(workspace, "scripts", "build.mjs"), 'new Worker(new URL("./build-job.mjs", import.meta.url));\n');
+  const manifest = { cases: [{ id: "launcher" }], coveredEntries: { launcher: [entry] }, exemptions: [] };
+  const worker = "worker:packages/fixture/index-job.mjs";
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: `Uncovered runtime entry: ${worker}` });
+  manifest.coveredEntries.launcher.push(worker);
   assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: 2, covered: 2 });
+});
+
+for (const { name, path, declaration, entry, launch } of [
+  { name: "string bin", path: "scripts/cli", declaration: { bin: "./scripts/cli" },
+    entry: "bin:fixture:fixture:packages/fixture/scripts/cli",
+    launch: '#!/usr/bin/env node\nimport { Worker } from "node:worker_threads"; new Worker(new URL("../index-job.mjs", import.meta.url));' },
+  { name: "mapped bin", path: "scripts/cli.launch", declaration: { bin: { launch: "./scripts/cli.launch" } },
+    entry: "bin:fixture:launch:packages/fixture/scripts/cli.launch",
+    launch: '#!/usr/bin/env -S node --no-warnings\nimport { fork } from "node:child_process"; fork(\nnew URL("../index-job.mjs", import.meta.url));' },
+  { name: "extension", path: "generated/ext", declaration: { pi: { extensions: ["./generated/ext"] } },
+    entry: "extension:packages/fixture/generated/ext",
+    launch: 'import { Worker } from "node:worker_threads"; new Worker(new URL("../index-job.mjs", import.meta.url));' },
+]) test(`declared ${name} exposes workers without a recognized suffix`, t => {
+  const root = fixture(t);
+  const workspace = join(root, "packages", "fixture");
+  mkdirSync(join(workspace, path, ".."), { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", type: "module", ...declaration }));
+  writeFileSync(join(workspace, path), launch, { mode: 0o755 });
+  writeFileSync(join(workspace, "index-job.mjs"), "export {};\n");
+  const manifest = { cases: [{ id: "launcher" }], coveredEntries: { launcher: [entry] }, exemptions: [] };
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: "Uncovered runtime entry: worker:packages/fixture/index-job.mjs" });
+  manifest.coveredEntries.launcher.push("worker:packages/fixture/index-job.mjs");
+  assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: 2, covered: 2 });
+});
+
+test("declared launcher inspection keeps non-Node bins and rejects checkout escapes", { skip: process.platform === "win32" }, t => {
+  const parent = fixture(t);
+  const root = join(parent, "repo");
+  const workspace = join(root, "packages", "fixture");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", bin: "./cli" }));
+  writeFileSync(join(workspace, "cli"), '#!/bin/sh\ncase "$1" in fork) exit 0;; esac\n');
+  assert.deepEqual(discoverRuntimeEntries(root), ["bin:fixture:fixture:packages/fixture/cli"]);
+  rmSync(join(workspace, "cli"));
+  writeFileSync(join(parent, "outside"), '#!/usr/bin/env node\nconsole.log("outside");\n');
+  symlinkSync(join(parent, "outside"), join(workspace, "cli"));
+  assert.throws(() => discoverRuntimeEntries(root), /Declared runtime entry is missing or not a file inside the checkout: packages\/fixture\/cli/);
+});
+
+for (const [kind, extensions, files] of [
+  ["exact file", ["./generated/extensions/main.ts"], ["main.ts"]],
+  ["directory", ["./generated/extensions"], ["main.ts", "nested/index.ts", "omit.ts", "restore.ts"]],
+  ["glob and overrides", ["./generated/extensions/**/*.ts", "!{omit,restore}.ts", "+generated/extensions/restore.ts", "-generated/extensions/nested/index.ts"], ["main.ts", "restore.ts"]],
+]) test(`Pi extension inventory resolves ${kind} and checks its direct workers`, t => {
+  const root = realpathSync(fixture(t));
+  const workspace = join(root, "packages", "fixture");
+  const dir = join(workspace, "generated", "extensions");
+  mkdirSync(join(dir, "nested"), { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", pi: { extensions } }));
+  writeFileSync(join(dir, "main.ts"), `
+    import { Worker } from "node:worker_threads";
+    throw new Error("The inventory must never execute an extension");
+    new Worker(new URL("../../index-job.mjs", import.meta.url));
+  `);
+  writeFileSync(join(workspace, "index-job.mjs"), "export {};\n");
+  for (const file of ["nested/index.ts", "omit.ts", "restore.ts", ".hidden.ts", "readme.md"]) {
+    writeFileSync(join(dir, file), "export {};\n");
+  }
+  const manager = new DefaultPackageManager({ cwd: root, agentDir: root });
+  assert.deepEqual(manager.collectManifestFiles(workspace, "extensions").allFiles.sort(), files.map(file => join(dir, file)).sort());
+  const entries = files.map(file => `extension:packages/fixture/generated/extensions/${file}`).sort();
+  const worker = "worker:packages/fixture/index-job.mjs";
+  const manifest = { cases: [{ id: "launcher" }], coveredEntries: { launcher: [] }, exemptions: [] };
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: [...entries, worker].map(entry => `Uncovered runtime entry: ${entry}`).join("\n") });
+  manifest.coveredEntries.launcher.push(...entries);
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: `Uncovered runtime entry: ${worker}` });
+  manifest.coveredEntries.launcher.push(worker);
+  assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: entries.length + 1, covered: entries.length + 1 });
+  manifest.coveredEntries.launcher.push("extension:packages/fixture/generated/extensions/.hidden.ts");
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: "Stale runtime entry: extension:packages/fixture/generated/extensions/.hidden.ts" });
+});
+
+test("Pi extension inventory rejects paths and symlinks outside the checkout", { skip: process.platform === "win32" }, t => {
+  const parent = fixture(t);
+  const root = join(parent, "repo");
+  const workspace = join(root, "packages", "fixture");
+  const generated = join(workspace, "generated");
+  const outside = join(parent, "outside");
+  mkdirSync(generated, { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(outside, "entry.ts"), "export {};\n");
+  symlinkSync(outside, join(workspace, "external-dir"));
+  symlinkSync(join(outside, "entry.ts"), join(generated, "entry.ts"));
+  for (const declaration of ["../../../outside/entry.ts", "../../../outside/*.ts", "./external-dir", "./external-dir/*.ts", "./generated", "./generated/*.ts", "./generated/entry.ts"]) {
+    writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", pi: { extensions: [declaration] } }));
+    assert.throws(() => discoverRuntimeEntries(root), /missing or not a file inside the checkout/, declaration);
+  }
+});
+
+test("worker discovery rejects unverifiable targets", t => {
+  const root = fixture(t);
+  const workspace = join(root, "packages", "fixture");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture" }));
+  const source = join(workspace, "index.mjs");
+  for (const [line, error] of [
+    ['new Worker(process.env.RUNTIME_JOB)', /Worker entry must be a static relative URL/],
+    ['fork("./cwd-relative.mjs")', /fork entry must be a static relative URL/],
+    ['new Worker(new URL("./missing.mjs", import.meta.url))', /Worker entry is missing or not a file inside the checkout/],
+    ['fork(new URL("../../../outside.mjs", import.meta.url))', /fork entry is missing or not a file inside the checkout/],
+  ]) {
+    writeFileSync(source, line);
+    assert.throws(() => discoverRuntimeEntries(root), error);
+  }
 });
 
 test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
@@ -63,7 +214,7 @@ test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
   assert.match(failed.stderr, /EISDIR|EPERM|EACCES/);
   const gate = fileURLToPath(new URL("./performance/runtime-report.mjs", import.meta.url));
   const rejected = spawnSync(process.execPath, [gate, "require-job"], { cwd: root, encoding: "utf8", env: {
-    ...process.env, CHANGES_RESULT: "failure", RUNTIME_SELECTION: "docs-only", RUNTIME_RESULT: "skipped", RUNTIME_VERIFIED: "",
+    ...process.env, CHANGES_RESULT: "failure", RUNTIME_SELECTION: "docs-only", RUNTIME_RESULT: "skipped",
   } });
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /Runtime lifecycle selector: failure/);
@@ -102,6 +253,9 @@ test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
     assert.match(result, /^workspace=true$/m, path);
   }
   assert.match(selectNewChange("docs/guides/executable.md", "#!/bin/sh\nexit 0\n", true), /^runtime_lifecycle=run$/m);
+  const launcher = selectNewChange("packages/example/scripts/cli", "#!/usr/bin/env node\nexport {};\n", true);
+  assert.match(launcher, /^runtime_lifecycle=run$/m);
+  assert.match(launcher, /^workspace=true$/m);
 });
 
 test("measured results must match the required case IDs exactly once", () => {
@@ -118,20 +272,83 @@ test("measured results must match the required case IDs exactly once", () => {
   assert.throws(() => validateRuntimeReport({ ...report, cases: [measured("a"), timedOut] }, manifest, candidate), /invalid resource measurement for wallMs/);
 });
 
+const domainCandidate = "c".repeat(40);
+function checkDomainCase(id, measurements, trace, seed) {
+  const limits = { wallMs: 100 };
+  const manifest = { version: 1, suite: "runtime-pr-v1", cases: [{ id, limits, seed }] };
+  const report = { version: 1, manifestVersion: 1, suite: manifest.suite, candidate: domainCandidate, cases: [
+    { id, seed, status: "passed", trace, measurements, limits, resources: { wallMs: 20 } },
+  ] };
+  validateRuntimeReport(report, manifest, domainCandidate);
+}
+
+test("publication evidence requires the intended owner, scale and budgets", () => {
+  const observed = { taskLookups: 1, snapshots: 1, ownerNotifications: 1, unrelatedNotifications: 0, disposedNotifications: 0 };
+  const trace = [
+    { phase: "warm", unrelated: 16, history: 1000, seed: 1427 },
+    { phase: "terminal", id: "bgs_00000000000000000001", recipient: "owner" },
+    { phase: "publication", observed, limits: observed },
+    { phase: "idle", idleLookups: 0 },
+    { phase: "converged", frames: 1, exactLookups: 0 },
+  ];
+  const check = (measurements, events = trace) => checkDomainCase("background-16", measurements, events, 1427);
+  check({ observed, limits: observed });
+  const wrongCounts = { ...observed, ownerNotifications: 0, unrelatedNotifications: 1 };
+  assert.throws(() => check({ observed: wrongCounts, limits: wrongCounts }), /incorrect publication counts/);
+  assert.throws(() => check({ observed, limits: wrongCounts }), /incorrect publication limits/);
+  assert.throws(() => check({ observed, limits: observed }, [{ ...trace[0], unrelated: 1, history: 0 }, ...trace.slice(1)]), /incorrect publication scale/);
+  assert.throws(() => check({ observed, limits: observed }, [trace[0], { ...trace[1], recipient: "other-0" }, ...trace.slice(2)]), /wrong terminal recipient/);
+});
+
+test("lifecycle evidence requires both policy scales and exact passing test names", () => {
+  const policyTrace = [{ phase: "policy-replay-restrict-restore", grants: [1, 16], expectedRevocationOnTighten: true, expectedReplayPublications: 1 }];
+  checkDomainCase("policy-grants", { passed: 5, grants: [1, 16] }, policyTrace);
+  assert.throws(() => checkDomainCase("policy-grants", { passed: 0, grants: [1, 16] }, policyTrace), /incomplete passing tests/);
+  assert.throws(() => checkDomainCase("policy-grants", { passed: 5, grants: [1, 1] }, policyTrace), /incorrect grant scales/);
+  const expiry = ["fenced expiry advances past eight unreadable launches and backs off",
+    "a failed stop does not suppress the next one and a replacement host finishes both"];
+  checkDomainCase("expiry-backoff", { passed: expiry }, [{ phase: "finished" }]);
+  for (const passed of [[], [expiry[0], expiry[0]]]) {
+    assert.throws(() => checkDomainCase("expiry-backoff", { passed }, [{ phase: "finished" }]), /missing, duplicated or skipped test evidence/);
+  }
+  assert.throws(() => checkDomainCase("unknown-case", { passed: 1 }, [{ phase: "finished" }]), /no PR measurement contract/);
+});
+
 test("required aggregate accepts a proven skip or a successful job with validated evidence", t => {
-  const admitted = { selector: "success", selection: "run", result: "success", verified: "true" };
-  assert.doesNotThrow(() => requireRuntimeJob(admitted));
-  assert.doesNotThrow(() => requireRuntimeJob({ ...admitted, selection: "docs-only", result: "skipped", verified: "" }));
+  const admitted = { selector: "success", selection: "run", result: "success" };
+  const out = fixture(t);
+  const candidate = "c".repeat(40);
+  const limits = { wallMs: 100 };
+  const manifest = { version: 1, suite: "fixture", cases: [{ id: "a", limits }, { id: "b", limits, shard: "extra" }] };
+  const manifestPath = join(out, "cases.json");
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  const save = (shard, id, sha = candidate) => {
+    const dir = join(out, `runtime-lifecycle-${shard}`);
+    mkdirSync(dir, { recursive: true });
+    const report = { version: 1, manifestVersion: 1, suite: "fixture", candidate: sha, platform: "linux", arch: "x64", node: "v24.14.1",
+      cases: [{ id, status: "passed", trace: ["finished"], measurements: { callbacks: 1 }, limits, resources: { wallMs: 20 } }] };
+    writeFileSync(join(dir, "report.json"), JSON.stringify(report));
+  };
+  const script = fileURLToPath(new URL("./performance/runtime-report.mjs", import.meta.url));
+  const check = (env = {}) => spawnSync(process.execPath, [script, "require-job", out, manifestPath, candidate], { encoding: "utf8",
+    env: { ...process.env, CHANGES_RESULT: "success", RUNTIME_SELECTION: "run", RUNTIME_RESULT: "success", ...env } });
+  assert.equal(check({ RUNTIME_SELECTION: "docs-only", RUNTIME_RESULT: "skipped" }).status, 0);
+  save("lifecycle", "a");
+  const missing = check();
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /ENOENT.*runtime-lifecycle-extra\/report\.json/);
+  save("extra", "b", "d".repeat(40));
+  const stale = check();
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /identity or version mismatch/);
+  save("extra", "b");
+  const accepted = check();
+  assert.equal(accepted.status, 0, accepted.stderr);
   for (const result of ["skipped", "cancelled", "failure", "timed_out", ""]) {
     assert.throws(() => requireRuntimeJob({ ...admitted, result }), /Runtime lifecycle gate/);
   }
-  assert.throws(() => requireRuntimeJob({ ...admitted, verified: "" }), /validated-report=missing/);
   assert.throws(() => requireRuntimeJob({ ...admitted, selection: "" }), /selection=missing/);
   assert.throws(() => requireRuntimeJob({ ...admitted, selector: "failure" }), /selector: failure/);
-  const script = fileURLToPath(new URL("./performance/runtime-report.mjs", import.meta.url));
-  const missing = spawnSync(process.execPath, [script, "validate", join(fixture(t), "absent.json")], { encoding: "utf8" });
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /ENOENT.*absent\.json/);
 });
 
 test("Linux watchdog counts waited child I/O once and enforces final counters", { skip: process.platform !== "linux" }, t => {

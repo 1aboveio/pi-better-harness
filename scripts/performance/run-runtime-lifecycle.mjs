@@ -5,22 +5,23 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import { checkRuntimeInventory } from "./runtime-inventory.mjs";
-import { readManifest, reportVersion, validateRuntimeReport } from "./runtime-report.mjs";
+import { readManifest, reportVersion, runtimeShard, validateRuntimeReport } from "./runtime-report.mjs";
 import { runtimeWorkloadNodeArgs } from "./runtime-test-cases.mjs";
 
 const [output, ...args] = process.argv.slice(2);
-const [caseFlag, caseId, faultFlag, fault = "none"] = args;
-if (!output || (args.length && (caseFlag !== "--case" || !caseId || (args.length !== 2 && (args.length !== 4 || faultFlag !== "--fault")))) ||
-    !["none", "drop", "duplicate", "leak", "stall"].includes(fault) || (fault !== "none" && caseId !== "background-1")) {
-  throw new Error("Usage: run-runtime-lifecycle.mjs <new-evidence-dir> [--case <id> [--fault drop|duplicate|leak|stall]]");
+const [option, name, faultFlag, fault = "none"] = args;
+if (!output || (args.length && (!name || !["--case", "--shard"].includes(option) || (args.length !== 2 &&
+    (args.length !== 4 || option !== "--case" || name !== "background-1" || faultFlag !== "--fault" ||
+      !["drop", "duplicate", "leak", "stall"].includes(fault)))))) {
+  throw new Error("Usage: run-runtime-lifecycle.mjs <new-evidence-dir> [--shard <name> | --case <id> [--fault drop|duplicate|leak|stall]]");
 }
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const work = fileURLToPath(new URL("./runtime-workload.mjs", import.meta.url));
 const watchdog = fileURLToPath(new URL("./runtime-watchdog.py", import.meta.url));
 const isolate = fileURLToPath(new URL("../isolate-registry.mjs", import.meta.url));
 const manifest = readManifest(new URL("./runtime-pr-cases.json", import.meta.url));
-const selected = manifest.cases.filter(entry => !caseId || entry.id === caseId);
-if (!selected.length) throw new Error(`Unknown runtime case: ${caseId}`);
+const selected = manifest.cases.filter(entry => !option || (option === "--case" ? entry.id : runtimeShard(entry)) === name);
+if (!selected.length) throw new Error(`Unknown runtime selection: ${name}`);
 const evidence = resolve(output);
 mkdirSync(evidence, { recursive: true });
 const candidate = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
@@ -41,7 +42,7 @@ try {
         ...runtimeWorkloadNodeArgs(id), "--import", isolate, work, id, fault, String(seed ?? "")], {
         cwd: root, stdio: "inherit",
         env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, PI_OFFLINE: "1",
-          PI_TEST_PRIVATE_RUNTIME_NODE: process.execPath },
+          PI_TEST_PRIVATE_RUNTIME_NODE: process.execPath, PI_KV_REPORT_DIR: dir, PI_KV_CANDIDATE: candidate },
       });
       const signals = ["SIGTERM", "SIGINT"];
       const kill = () => child.kill("SIGTERM");

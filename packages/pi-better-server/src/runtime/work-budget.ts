@@ -95,11 +95,11 @@ export function createWorkBudget(buffer = new SharedArrayBuffer(Int32Array.BYTES
         return value;
       } catch (error) { finish(true); throw error; }
     },
-    enter(lane: WorkLane) {
+    enter(lane: WorkLane, reserve = 0) {
       const index = lanes.indexOf(lane);
       for (;;) {
         const used = Atomics.load(counters, index);
-        if (used >= limits[index]!) { Atomics.add(counters, index + 6, 1); return undefined; }
+        if (used >= limits[index]! - reserve) { Atomics.add(counters, index + 6, 1); return undefined; }
         if (Atomics.compareExchange(counters, index, used, used + 1) === used) break;
       }
       Atomics.add(counters, index + 3, 1);

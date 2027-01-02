@@ -16,8 +16,72 @@ import type { DialogAnswer, PendingDialog } from "./ui-bridge.ts";
 
 export type { DialogAnswer, PendingDialog };
 
+export const HOSTED_INPUT_CAPABILITY = "hosted-input-id-v1";
+export const HOSTED_INPUT_RECEIPT_CAPABILITY = "hosted-input-receipt-v1";
+export const HOSTED_CANCELLATION_CAPABILITY = "hosted-cancel-receipt-v1";
+export const HOSTED_INPUT_SNAPSHOT_CAPABILITY = "hosted-input-snapshot-v1";
+export type HostedInputType = "prompt" | "steer" | "follow_up";
+
+export interface HostedInputIdentity {
+  messageId?: string;
+  /** Look up the original submission only. An unknown ID cannot admit work. */
+  retryOnly?: boolean;
+  /** Optionally pin a first submission to the run/idle target from get_state. */
+  expectedRunId?: string;
+}
+
+export type HostedInputCommand = Extract<RpcCommand, { type: HostedInputType }> & HostedInputIdentity;
+export type HostedInputRequest = HostedInputCommand & { sessionId: string };
+
+export interface HostedInputReceiptRequest {
+  id?: string;
+  type: "get_hosted_input_receipt";
+  sessionId: string;
+  messageId: string;
+}
+
+type Evidence<T extends object> = { status: "unknown" } | ({ status: "confirmed" } & T);
+export type HostedInputRecovery = { status: "pending" | "pending_verification" } |
+  { status: "withdrawn" | "invalidated"; reason: string };
+
+export interface HostedInputReceipt {
+  messageId: string;
+  received: { status: "confirmed" };
+  handedToPi: Evidence<{ at: string }>;
+  history: Evidence<{ entryId: string }>;
+  modelRequest: Evidence<{ requestId: string; messageIndex: number }>;
+  /** Present when recovery needs to report a pending or retired delivery. */
+  recovery?: HostedInputRecovery;
+}
+
+export function hasHostedInputDeliveryEvidence(receipt: HostedInputReceipt): boolean {
+  return receipt.history.status === "confirmed" || receipt.modelRequest.status === "confirmed";
+}
+
+export type HostedInputSnapshot = { status: "unavailable" } | {
+  status: "available";
+  receipts: HostedInputReceipt[];
+  queuedMessageIds: string[];
+};
+
+/** A presentation refresh that could not sample its retired runtime. Contains no snapshot data. */
+export type RetiredPresentationSnapshot = { snapshotStatus: "retired"; replacementReady: boolean };
+
+export function receivedHostedInput(messageId: string): HostedInputReceipt {
+  return { messageId, received: { status: "confirmed" }, handedToPi: { status: "unknown" },
+    history: { status: "unknown" }, modelRequest: { status: "unknown" } };
+}
+
+export function isHostedMessageId(value: unknown): value is string {
+  return typeof value === "string" && /^[\x21-\x7e]{1,200}$/.test(value);
+}
+
 /** A Pi RPC command addressed to one hosted session. */
-export type SessionCommand = RpcCommand extends infer C ? (C extends RpcCommand ? C & { sessionId: string } : never) : never;
+export type SessionCommand = ((Exclude<RpcCommand, { type: HostedInputType }> | CancelRunCommand) & { sessionId: string }) | HostedInputRequest | HostedInputReceiptRequest;
+
+export function isHostedInputType(type: string): type is HostedInputType {
+  return type === "prompt" || type === "steer" || type === "follow_up";
+}
 
 export type SessionStatus = "running" | "closed";
 
@@ -58,7 +122,18 @@ export interface CancelRunCommand {
   type: "cancel_run";
   expectedRunId: string;
   action: "abort" | "dequeue" | "abort_and_dequeue" | "abort_retry" | "abort_compaction" | "abort_bash";
+  operationId?: string;
+  /** Only read the receipt for the original payload. Never admit a new cancellation. */
+  retryOnly?: boolean;
 }
+
+export type CancellationIdentity = Required<Pick<CancelRunCommand, "operationId" | "expectedRunId" | "action">>;
+export type RetrievedQueue = { steering: string[]; followUp: string[] };
+export type CancellationReceipt = CancellationIdentity & { sessionId: string } & (
+  | { status: "accepted" | "terminated"; queue?: RetrievedQueue }
+  | { status: "rejected"; error: string }
+  | { status: "pending_verification" }
+);
 
 export interface HelloCommand {
   id?: string;
@@ -128,7 +203,8 @@ export type MoveCommand =
  * - `extension_ui_response` answers a pending dialog (`requestId`); only the lease holder may.
  */
 export type ControlCommand =
-  | { id?: string; type: "subscribe"; sessionId: string; sinceSeq?: number }
+  | { id?: string; type: "subscribe"; sessionId: string; sinceSeq?: number; generation?: string }
+  | { id?: string; type: "unsubscribe"; sessionId: string }
   | { id?: string; type: "acquire_control"; sessionId: string; /** Set by the attach companion so the daemon can tell its lease from a person's. */ companion?: boolean }
   | { id?: string; type: "release_control"; sessionId: string }
   | ({ id?: string; type: "extension_ui_response"; sessionId: string; requestId: string } & DialogAnswer);
@@ -140,7 +216,8 @@ export type ClientCommand = HelloCommand | DaemonCommand | ControlCommand | Sess
   | ({ id?: string; type: "runtime_upgrade" } & UpgradeRequest)
   | { id?: string; type: "runtime_restart"; instanceId: string }
   | { id?: string; type: "runtime_upgrade_status" }
-  | { id?: string; type: "client_reload"; sessionId: string };
+  | { id?: string; type: "client_reload"; sessionId: string }
+  | { id?: string; type: "client_snapshot"; sessionId: string; includeHostedInputs?: boolean; presentationRefresh?: boolean };
 
 export type DaemonResponse =
   | { id?: string; type: "response"; command: "runtime_cancellation_status" | "runtime_cancel_task" | "runtime_query_cancellation"; success: true; data: unknown }
@@ -176,7 +253,7 @@ export const MOVE_COMMANDS: ReadonlySet<string> = new Set([
 
 export const DAEMON_COMMANDS: ReadonlySet<string> = new Set(["list_sessions", "create_session", "open_session", "rename_session", "close_session", "start_companion", "stop_companion", ...MOVE_COMMANDS]);
 
-export const CONTROL_COMMANDS: ReadonlySet<string> = new Set(["subscribe", "acquire_control", "release_control", "extension_ui_response"]);
+export const CONTROL_COMMANDS: ReadonlySet<string> = new Set(["subscribe", "unsubscribe", "acquire_control", "release_control", "extension_ui_response"]);
 
 /** Pi RPC commands that rebind the whole session; the daemon pins one session file per session id. */
 export const UNSUPPORTED_SESSION_COMMANDS: ReadonlySet<string> = new Set(["new_session", "switch_session", "fork", "clone"]);
