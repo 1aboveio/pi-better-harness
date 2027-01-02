@@ -118,11 +118,14 @@ export function changeCallbackSetting(
 export interface CallbackBatchHost {
   /** Older Pi shares this object; newer Pi supplies per-extension wrappers. */
   events?: object;
+  /** Native Pi throws synchronously before delegation. Rejection after return can be ambiguous. */
   sendMessage(
     message: { customType: string; content: string; display: boolean; details?: unknown },
     options: Record<string, unknown>,
   ): unknown;
 }
+
+export type CallbackWakeAdmission = boolean | { onRefused(): void };
 
 export interface CallbackBatchEvent {
   receiptId?: string;
@@ -134,7 +137,8 @@ export interface CallbackBatchEvent {
   detailTool: CallbackDetailTool;
   callback?: boolean;
   /** Admit a turn immediately before handoff. False still delivers the evidence. */
-  triggerTurn?: () => boolean;
+  triggerTurn?: () => CallbackWakeAdmission;
+  onUncertainHandoff?: () => void;
   /** Lifecycle/work outcome; independent of semantic task correctness. */
   outcome?: string;
   /**
@@ -735,16 +739,20 @@ export function createCallbackBatcher(
     }
 
     const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id): id is string => Boolean(id)) };
+    const reservations: Array<{ onRefused(): void }> = [];
+    let handedToHost = false;
     try {
       let triggerTurn = false;
       for (const [, { event }] of representedItems) {
         // Each represented event may need to reserve its own wake cause.
-        if (event.triggerTurn?.() !== false) triggerTurn = true;
+        const admission = event.triggerTurn?.();
+        if (typeof admission === "object") reservations.push(admission);
+        if (admission !== false) triggerTurn = true;
       }
       // Pi may defer the requested run while settled handlers finish, leaving
       // isIdle() true. Permit no second handoff until a run starts.
       awaitingRun = triggerTurn && mode === "followUp" && gated;
-      await host.sendMessage(
+      const handoff = host.sendMessage(
         {
           customType: "background-completion-batch",
           content: packed.text,
@@ -755,8 +763,17 @@ export function createCallbackBatcher(
         // a custom message at the turn boundary without continuing the agent.
         { deliverAs: mode, triggerTurn },
       );
+      handedToHost = true;
+      await handoff;
     } catch {
-      receiptDetails.completionEventIds.length = 0;
+      if (!handedToHost) {
+        for (const reservation of reservations) {
+          try { reservation.onRefused(); } catch { /* Keep the reservation if release cannot be saved. */ }
+        }
+      } else {
+        // The host may already have appended the receipt-bearing message.
+        for (const [, { event }] of representedItems) event.onUncertainHandoff?.();
+      }
       awaitingRun = false;
       for (const [key, item] of representedItems) requeue(key, item, true);
       for (const [key, item] of overflowItems) requeue(key, item, false);

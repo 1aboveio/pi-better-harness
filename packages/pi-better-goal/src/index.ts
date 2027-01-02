@@ -1414,7 +1414,7 @@ function installGoal(pi: ExtensionAPI): void {
 
   pi.events.on("pi-better-goal:grouped-wait-wake", (value) => {
     const request = value as { session: ExtensionContext["sessionManager"]; goalId: string | null; goalAnchor: string | null;
-      wait: Parameters<typeof backgroundWaitKey>[0]; allowed: boolean };
+      wait: Parameters<typeof backgroundWaitKey>[0]; allowed: boolean; onRefused?: () => void };
     const ctx = currentCtx;
     if (!ctx || request?.session !== ctx.sessionManager) return;
     const goal = getGoal(ctx);
@@ -1430,7 +1430,16 @@ function installGoal(pi: ExtensionAPI): void {
     // The callback and manual resume share the same durable interpretation cause.
     appendContinuationState({ ...(continuation ?? createContinuationState(goal.goalId)),
       wake: { ...wake, used: [...wake.used, key], sends: wake.sends + 1 } });
+    const execution = executionGeneration;
     request.allowed = true;
+    request.onRefused = () => {
+      if (currentCtx !== ctx || executionGeneration !== execution || getGoal(ctx)?.goalId !== goal.goalId) return;
+      const current = currentContinuationState(ctx, goal.goalId);
+      if (!current?.wake?.used.includes(key)) return;
+      appendContinuationState({ ...current, wake: { ...current.wake,
+        used: current.wake.used.filter(used => used !== key), sends: Math.max(0, current.wake.sends - 1) } });
+      refreshDecision(ctx);
+    };
     refreshDecision(ctx);
   });
 

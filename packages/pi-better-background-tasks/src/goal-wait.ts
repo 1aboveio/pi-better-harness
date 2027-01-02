@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CallbackWakeAdmission } from "./shared-callback-batcher.js";
 
 export interface ObservedGoalWait {
   waitId: string;
@@ -9,11 +10,12 @@ export interface ObservedGoalWait {
   dependencies: Array<{ id: string; terminalRevision: number; terminalOutcome: string | null }>;
 }
 
-/** Read the recipient's current policy at handoff. The outbox still owns delivery. */
-export function mayWakeForGroupedWait(pi: ExtensionAPI, ctx: ExtensionContext, wait: Pick<ObservedGoalWait, "waitId" | "generation">,
-  { goalId, goalAnchor }: { goalId: string | null; goalAnchor: string | null }): boolean {
+/** Reserve an eligible wake at handoff. The outbox still owns receipt delivery. */
+export function reserveGroupedWaitWake(pi: ExtensionAPI, ctx: ExtensionContext, wait: Pick<ObservedGoalWait, "waitId" | "generation">,
+  { goalId, goalAnchor }: { goalId: string | null; goalAnchor: string | null }): CallbackWakeAdmission {
   if (process.env.PI_BETTER_BACKGROUND_GROUPED_WAKE_DISABLED === "1") return false;
-  const request = { session: ctx.sessionManager, wait, goalId, goalAnchor, allowed: !goalId };
+  const request: { session: ExtensionContext["sessionManager"]; wait: typeof wait; goalId: string | null; goalAnchor: string | null;
+    allowed: boolean; onRefused?: () => void } = { session: ctx.sessionManager, wait, goalId, goalAnchor, allowed: !goalId };
   pi.events.emit("pi-better-goal:grouped-wait-wake", request);
-  return request.allowed;
+  return request.allowed && (request.onRefused ? { onRefused: request.onRefused } : true);
 }

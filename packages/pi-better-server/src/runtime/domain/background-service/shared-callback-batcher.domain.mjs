@@ -542,22 +542,40 @@ export function createCallbackBatcher(host, options = {}) {
             return false;
         }
         const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id) => Boolean(id)) };
+        const reservations = [];
+        let handedToHost = false;
         try {
             let triggerTurn = false;
             for (const [, { event }] of representedItems) {
-                if (event.triggerTurn?.() !== false)
+                const admission = event.triggerTurn?.();
+                if (typeof admission === "object")
+                    reservations.push(admission);
+                if (admission !== false)
                     triggerTurn = true;
             }
             awaitingRun = triggerTurn && mode === "followUp" && gated;
-            await host.sendMessage({
+            const handoff = host.sendMessage({
                 customType: "background-completion-batch",
                 content: packed.text,
                 display: true,
                 ...(receiptDetails.completionEventIds.length ? { details: receiptDetails } : {}),
             }, { deliverAs: mode, triggerTurn });
+            handedToHost = true;
+            await handoff;
         }
         catch {
-            receiptDetails.completionEventIds.length = 0;
+            if (!handedToHost) {
+                for (const reservation of reservations) {
+                    try {
+                        reservation.onRefused();
+                    }
+                    catch { }
+                }
+            }
+            else {
+                for (const [, { event }] of representedItems)
+                    event.onUncertainHandoff?.();
+            }
             awaitingRun = false;
             for (const [key, item] of representedItems)
                 requeue(key, item, true);
