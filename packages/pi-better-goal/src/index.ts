@@ -594,27 +594,33 @@ function installGoal(pi: ExtensionAPI): void {
     const ready = result.kind === "ready";
     const review = result.kind === "human" && result.reviewSummary;
     const used = decisionContinuation?.wake?.used ?? [];
-    const choices = (ready || review ? result.actions ?? (result.key ? [{ key: result.key, reason: result.reason }] : []) : [])
-      .filter(action => !used.includes(`workflow:${action.key}`));
+    const manual = new Set(resumeOptions?.choices.filter(choice => choice.manual).map(choice => choice.key));
+    const choices: NonNullable<typeof resumeOptions>["choices"] = (ready || review ? result.actions ?? (result.key ? [{ key: result.key, reason: result.reason }] : []) : [])
+      .filter(action => !used.includes(`workflow:${action.key}`))
+      .map(action => manual.has(action.key) ? { ...action, manual: true as const } : action);
     const approvals = result.approvals ?? [];
     const planRevision = result.milestones?.revision ?? 0;
     const changed = resumeOptions?.choices.length && (resumeOptions.planRevision !== planRevision ||
       JSON.stringify(resumeOptions.choices) !== JSON.stringify(choices) || JSON.stringify(resumeOptions.approvals) !== JSON.stringify(approvals));
     if (result.kind === "unknown") {
-      if (resumeOptions) resumeOptions = { ...resumeOptions, choices: [], requireChoice: true };
+      if (resumeOptions || approvals.length) {
+        resumeOptions = { choices: [], approvals: result.approvals ?? resumeOptions?.approvals ?? [], planRevision, requireChoice: true };
+      }
     } else {
       resumeOptions = { choices, approvals, planRevision, requireChoice: !!(changed || resumeOptions?.requireChoice || choices.length > 1) };
     }
+    const manualOnly = ready && choices.length > 0 && choices.every(choice => choice.manual);
     const waiting = result.kind === "wait" && result.wakeAt !== undefined && result.wakeAt > Date.now();
     decisionObservation = {
       state: result.kind === "human" && !result.reviewSummary ? "needs-input" : waiting ? "waiting"
-        : ready && choices.length && !refusal && decisionGoal?.status === "paused" ? "paused" : "stalled",
+        : ready && choices.length && !refusal && (decisionGoal?.status === "paused" || manualOnly) ? "paused" : "stalled",
       owner: result.kind === "human" && !result.reviewSummary ? "You" : owner,
       reason: refusal ? `Workflow remains bound. ${refusal}` : result.kind === "unknown"
         ? `The coordinator cannot confirm the original workflow. Its work may still be running. ${result.reason}` : result.reason,
-      nextAction: refusal ? "Check the bound workflow's remaining actions again before requesting handoff."
-        : waiting ? `Recheck the scheduler at ${new Date(result.wakeAt!).toISOString()}.`
+      nextAction: waiting ? `Recheck the scheduler at ${new Date(result.wakeAt!).toISOString()}.`
+        : refusal ? "Check the bound workflow's remaining actions again before requesting handoff."
         : result.kind === "human" ? (result.humanNeed || result.reason)
+        : manualOnly ? "Use /goal resume to choose the next action."
         : ready ? result.reason : "Use /goal recheck to inspect the original workflow and scheduler evidence.",
       ...(choices.length === 1 && { actionKey: choices[0]!.key }), ...(waiting && { waitUntil: result.wakeAt }),
       ...(refusal && { handoffRefused: true }),
@@ -862,7 +868,8 @@ function installGoal(pi: ExtensionAPI): void {
       if (previous.blocked) wake.sends = 0;
       const cause = { key: `workflow:${fresh.key}`, reason: fresh.reason };
       wake.used = [...wake.used, cause.key];
-      resumeOptions = { ...options, choices: [], requireChoice: false };
+      const remaining = options.choices.filter(choice => choice.key !== fresh.key).map(choice => ({ ...choice, manual: true as const }));
+      resumeOptions = { ...options, choices: remaining, requireChoice: remaining.length > 0 };
       delete wake.reason;
       if (!attached) recordWorkflow(owner, plan, goal.goalId);
       const active = goal.status === "active" ? goal : goalWithStatus(goal, "active");
@@ -2790,10 +2797,14 @@ function installGoal(pi: ExtensionAPI): void {
         return;
       }
       if (result.kind === "ready" && result.key) {
-        const fresh = (result.actions ?? [result]).filter(action => !wake.used.includes(`workflow:${action.key}`));
+        const fresh = resumeOptions?.choices.filter(action => !action.manual) ?? [];
         const keys = fresh.map(action => `workflow:${action.key}`);
         if (keys.length) cause = { key: keys[0]!, keys, reason: fresh.map(action => action.reason).join("\n") };
-        else reason = "No new workflow action";
+        else if (resumeOptions?.choices.length) {
+          clearIdleContinuation();
+          refreshDecision(ctx, true);
+          return;
+        } else reason = "No new workflow action";
       }
     } else if (goal.workflowBinding && ISSUE_WORKFLOW_SKILLS.has(goal.workflowBinding.name)) {
       reason = "Workflow binding unavailable";

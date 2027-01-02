@@ -617,6 +617,30 @@ test("release_workflow lets a quiet unit through and fails open when the schedul
 });
 
 const HOLD = { id: "2", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: "Provide staging credentials" };
+
+test("a separate approval leaves scheduler retry and sync work with the coordinator", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  saveVerifiedPlan(h, [{ id: "1", status: "blocked", blockedReason: "retry-ci", blockedAt: new Date().toISOString() }, HOLD]);
+  const deadline = new Date(Date.now() + 60_000).toISOString();
+  const retry = { action: "wait", unit: "1", detail: `unit 1 is blocked (retry-ci); its next automatic attempt is at ${deadline}: keep a heartbeat until then and do not finish` };
+  const sync = { action: "sync", unit: null, detail: "Check the issue tree" };
+  for (const due of [[retry, sync], [retry]]) {
+    h.scheduler(due);
+    const result = await h.run("release_workflow");
+    assert.equal((result.details as { released: boolean }).released, false);
+    assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+    assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+    assert.match(h.text(await h.run("get_goal")), /Provide staging credentials/);
+  }
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  const { decision } = (await h.run("get_goal")).details as { decision: GoalDecision };
+  assert.equal(decision.state, "waiting");
+  assert.equal(decision.waitUntil, Date.parse(deadline));
+  assert.match(decision.nextAction, new RegExp(deadline));
+  assert.match(decision.resume?.approvals[0]!, /Provide staging credentials/);
+});
+
 const HANDOFF: Due = { action: "handoff", unit: null, detail: "write the handoff", settlement: [
   { unit: "2", status: "blocked", evidence: HOLD.humanNeed },
   { unit: "9", status: "delivered", evidence: "Acceptance check passed" },
@@ -851,7 +875,7 @@ test("manual resume requires a fresh choice when publication joins a prompted re
   const replay = replayGoalDecision(structuredClone(h.entries), false)!;
   assert.equal(replay.dispatch?.phase, "reserved");
   assert.equal(replay.dispatch?.actionKey, `workflow:${replayGoalDecision(saved, false)!.decision.resume!.choices[0]!.key}`);
-  assert.deepEqual(replay.decision.resume?.choices, []);
+  assert.deepEqual(replay.decision.resume?.choices.map(choice => choice.reason), ["- deliver (unit 2): Publish the release"]);
   assert.match(replay.decision.resume?.approvals[0]!, /Provide staging credentials/);
   assert.match(await status(), /Automatic continuation setting: off/);
   await h.accept();
@@ -861,6 +885,29 @@ test("manual resume requires a fresh choice when publication joins a prompted re
   assert.equal(h.userMessages.length, count + 1);
   assert.match(await status(), /Provide staging credentials/);
   assert.match(await status(), /Automatic continuation setting: off/);
+  for (const event of ["session_tree", "session_start"]) {
+    await h.handlers.get(event)!({ reason: "reload" }, h.ctx);
+    const { decision } = (await h.run("get_goal")).details as { decision: GoalDecision };
+    assert.equal(decision.state, "paused");
+    assert.match(decision.nextAction, /\/goal resume/);
+    assert.match(await status(), /Publish the release/);
+    assert.match(await status(), /Provide staging credentials/);
+    assert.doesNotMatch(await status(), /Repair the failing check/);
+    assert.equal(h.userMessages.length, count + 1);
+  }
+  await command("settings auto-continue on");
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  t.mock.timers.tick(120_000);
+  assert.equal(h.userMessages.length, count + 1);
+  assert.match(await status(), /Publish the release/);
+  Object.assign(h.ctx.ui, { select: async (_title: string, options: string[]) => {
+    assert.equal(options.length, 2);
+    assert.match(options[1]!, /Publish the release/);
+    return undefined;
+  } });
+  await command("resume");
+  assert.equal(h.userMessages.length, count + 1);
+  assert.match(await status(), /Provide staging credentials/);
 });
 
 test("recover an accepted workflow continuation by origin through reload", async t => {

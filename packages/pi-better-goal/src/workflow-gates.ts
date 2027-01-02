@@ -764,7 +764,6 @@ function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]
   if (due.length === 1 && due[0]!.action === "finish" && due[0]!.unit === null) {
     return { ...wake, kind: "ready", key: semanticKey("workflow-audit", run), reason: "The scheduler reports finish. Audit the Goal before requesting completion." };
   }
-  if (approvals.length) return { ...wake, kind: "human", reason: approvals.join("\n"), humanNeed: approvals.join("\n") };
   if (due.some((action) => action.action === "sync")) {
     return { ...wake, kind: "unknown", reason: `Live issue-tree evidence is unavailable. ${due.filter((action) => action.action === "sync").map(describe).join("\n")}` };
   }
@@ -772,6 +771,11 @@ function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]
   if (wakeAt !== undefined && wakeAt > Date.now()) {
     return { ...wake, kind: "wait", wakeAt, reason: "The scheduler is waiting for its next automatic attempt.",
       isCurrent: () => Date.now() < wakeAt && isCurrent() };
+  }
+  // A separate approval is visible alongside scheduler work, but cannot release its owner.
+  if (approvals.length && due.length && due.every(action =>
+    (action.action === "unblock" || action.action === "decide") && action.unit !== null && humanNeed(evidence.units.get(action.unit)))) {
+    return { ...wake, kind: "human", reason: approvals.join("\n"), humanNeed: approvals.join("\n") };
   }
   if (due.length === 0) return { ...wake, kind: "wait", reason: "The scheduler reports no work due." };
   return { ...wake, kind: "unknown", reason: "The scheduler reports no actionable work or verified retry deadline." };

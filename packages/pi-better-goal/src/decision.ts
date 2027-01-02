@@ -34,7 +34,7 @@ export interface GoalDecision extends DecisionView {
 }
 export interface ResumeOptions {
   planRevision: number;
-  choices: { key: string; reason: string }[];
+  choices: { key: string; reason: string; manual?: true }[];
   approvals: string[];
   requireChoice: boolean;
 }
@@ -126,6 +126,9 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     result = view("stalled", "Background observation is unavailable. Existing operations may still be running.", "Check the original operations.");
   } else if (observation) {
     result = observation;
+  } else if (evidence.resume?.choices.length && (!evidence.autoContinue || evidence.resume.choices.every(choice => choice.manual))) {
+    result = view("paused", evidence.autoContinue ? "The remaining actions require your choice." : "Automatic continuation is off.",
+      "Use /goal resume to choose the next action.", "You");
   } else if (fresh) {
     result = { ...view(evidence.autoContinue ? "stalled" : "paused",
       evidence.autoContinue ? "Next action is ready and has no acceptance receipt yet." : "Automatic continuation is off.",
