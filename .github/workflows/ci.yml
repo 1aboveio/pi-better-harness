@@ -306,6 +306,11 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test -w pi-better-ssh
 
+      - name: Verify Windows diagnostic redaction and capture limits
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: powershell
+        run: ./scripts/fixtures/windows-corporate-capture.test.ps1
+
       - name: Windows process unit and integration checks
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts

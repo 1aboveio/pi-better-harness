@@ -83,6 +83,22 @@ export function embeddedInvocation({ scenario, hostedCheck, nextPacks, evidence,
 // These are fixture watchdogs. Startup latencies are separate evidence.
 export const foregroundReadyMs = 180_000;
 
+// Public CI gets a fixed category only. Tool errors can contain local paths or user input.
+export function backgroundLaunchKind(reply) {
+  if (reply?.isError === false) {
+    if (reply.result?.details?.executionMode !== "embedded") return "wrong-mode";
+    return reply.result.details.id ? "ok" : "missing-id";
+  }
+  const text = reply?.result?.content?.[0]?.text;
+  if (typeof text !== "string") return "other";
+  if (/store-busy|another process is writing|database is locked/i.test(text)) return "store-busy";
+  if (/watchdog|worker unresponsive/i.test(text)) return "watchdog";
+  if (/timeout|timed out|deadline exceeded/i.test(text)) return "timeout";
+  if (/permission|denied|EACCES|EPERM/i.test(text)) return "permission";
+  if (/unavailable|not ready/i.test(text)) return "unavailable";
+  return "other";
+}
+
 export function embeddedFailureKind(error) {
   switch (error?.code) {
     case "ERR_ASSERTION": return "assertion";

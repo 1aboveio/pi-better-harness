@@ -6,8 +6,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
+import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, backgroundLaunchKind, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
 import { startContinuationModel } from "./support/subagent-offline-model.ts";
+
+test("launch diagnostics identify the failure without copying tool output", () => {
+  const failed = (text: string) => backgroundLaunchKind({ isError: true, result: { content: [{ text }] } });
+  assert.equal(failed("Another process is writing to the operation coordinator store. PRIVATE"), "store-busy");
+  assert.equal(failed("runtime-unhealthy: read worker unresponsive; watchdog deadline exceeded"), "watchdog");
+  assert.equal(failed("PRIVATE\nPI_EMBEDDED_LAUNCH\tok\t12"), "other");
+  assert.equal(backgroundLaunchKind({ isError: false, result: { details: { executionMode: "embedded", id: "PRIVATE" } } }), "ok");
+  assert.equal(backgroundLaunchKind({ isError: false, result: { details: { executionMode: "direct" } } }), "wrong-mode");
+});
 
 const owner = ["worker-ready", "b-ready", "live-owner", "ownership-checked"];
 const plans: Record<string, string[]> = {

@@ -11,6 +11,8 @@ public sealed class WindowsCorporateCapture {
     const int MaxRecords = 480, MaxLine = 12288;
     // Each 32,767-code-unit path needs at most 131,068 Base64 UTF-8 bytes.
     const int EmbeddedMaxLine = 270000, EmbeddedMaxBytes = 2 * 1024 * 1024;
+    static readonly Regex EmbeddedLaunch = new Regex(@"\API_EMBEDDED_LAUNCH\t(?:ok|wrong-mode|missing-id|store-busy|watchdog|timeout|permission|unavailable|other)\t[0-9]{1,7}\z", RegexOptions.CultureInvariant);
+    static readonly Regex EmbeddedDrain = new Regex(@"\API_EMBEDDED_DRAIN(?:\t[0-9]{1,5}){3}(?:\t[0-9]{1,7}){2}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedRpc = new Regex(@"\API_EMBEDDED_RPC\t12\t[0-9]{1,12}\.[0-9]{3}\t[0-9]{1,12}\.[0-9]{3}\tms\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedPhases = new Regex(@"\API_EMBEDDED_PHASE_MS(?:\t[0-9]{1,7}){4}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedDriver = new Regex(@"\API_EMBEDDED_DRIVER_MS(?:\t(?:[0-9]{1,6}|[12][0-9]{6}|3[0-5][0-9]{5}|3600000)){24}\z", RegexOptions.CultureInvariant);
@@ -24,6 +26,9 @@ public sealed class WindowsCorporateCapture {
     static readonly Regex Executable = new Regex(@"\A(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x1F\x7F]+\.exe\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     public static bool EmbeddedEnabled(string path) { return Path.GetFileName(path) == "embedded-timeline-live.tsv"; }
+
+    public static string ReadEmbeddedLaunch(string path) { return ReadEmbeddedTiming(path, EmbeddedLaunch); }
+    public static string ReadEmbeddedDrain(string path) { return ReadEmbeddedTiming(path, EmbeddedDrain); }
 
     public static string ReadEmbeddedRpcSummary(string path) {
         return ReadEmbeddedTiming(path, EmbeddedRpc);
@@ -207,6 +212,8 @@ public sealed class WindowsCorporateCapture {
                         } else if (!driverCaptured && EmbeddedDriver.IsMatch(text)) {
                             Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             driverCaptured = true;
+                        } else if (EmbeddedLaunch.IsMatch(text) || EmbeddedDrain.IsMatch(text)) {
+                            if (diagnosticLayers.Add(text.Split('\t')[0])) Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                         } else if (EmbeddedProgress.IsMatch(text)) {
                             lastEmbeddedProgress = text;
                         } else if (EmbeddedDiagnostic.IsMatch(text)) {

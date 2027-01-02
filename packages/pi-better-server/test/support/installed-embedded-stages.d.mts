@@ -5,6 +5,7 @@ export const targetedStages: readonly string[];
 export function assertEmbeddedCancellationReply(reply: unknown, params: { id: string; request_id: string }, operationId: string): string;
 export function assertEmbeddedCancellationReceipt(database: import("node:sqlite").DatabaseSync, operationId: string, requestKey: string): void;
 export const foregroundReadyMs: number;
+export function backgroundLaunchKind(reply: unknown): string;
 export function embeddedFailureKind(error: unknown): string;
 export function writeEmbeddedDiagnostic(layer: string, stage: string, kind: string, error?: unknown): void;
 export function attestInstalledPackages(npm: string, generation: Record<string, string>, integrity: Record<string, string>, options?: {
