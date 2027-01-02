@@ -503,7 +503,9 @@ test("an unrelated goal is never gated", async (t) => {
   const h = setup(t);
   await h.handlers.get("session_start")?.({ reason: "startup" }, h.ctx);
   await h.commands.get("goal")?.handler("write the docs", h.ctx);
-  assert.equal(h.text(await h.run("update_goal", { status: "complete" })), "Goal marked complete.");
+  assert.equal(h.text(await h.run("update_goal", { status: "complete", evidence: [
+    { criterion: "write the docs", result: "The published docs include the requested reference." },
+  ] })), "Goal marked complete.");
 });
 
 test("release_workflow is refused for a block the run retries itself, and allowed for a human hold", async (t) => {

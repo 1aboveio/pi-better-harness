@@ -36,12 +36,20 @@ memory and does not collect activity.
 - Background work that finishes while an `ask_user_question` is pending is handed to the agent right after the answer.
 - A compact goal widget that does not replace Pi's footer.
 - Background activity tracking for subagents and other registered providers.
-- An idle Goal needs an actionable reason to send another model request. Each eligible Todo step from the original stable-ID roster can trigger one turn. For standalone work, the agent can request one follow-up with `update_goal({status:"continue",nextAction:"Inspect the failing build"})` or wait for a person with `status:"human"` and the needed action. When `/goal` shows an unknown next step, `/goal resume` authorizes one manual turn or a workflow scheduler recheck.
+- An idle Goal needs an actionable reason to send another model request. Each eligible Todo step from the original stable-ID roster can trigger one turn. For a scoped standalone Goal, `update_goal` with `status:"continue"` takes a `nextAction` and a `scopeAction` naming the accepted criterion, gap, smallest sufficient action, and return condition. Use `status:"human"` when a person must act. When `/goal` shows an unknown next step, `/goal resume` authorizes one manual turn or a workflow scheduler recheck.
 - `PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES` limits identical retries (default 10). `PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS` limits automatic sends, including those triggered by background results. It inherits the retry limit when unset or invalid. For example, set the retry limit to 3 and the send limit to 50 to allow longer runs while stopping repeated outcomes early. Reaching either limit holds automatic continuation until `/goal resume`.
 - Identical outcomes back off linearly from 60 to 600 seconds by default. A verified workflow unit that was initially open can renew the allowance once when it succeeds. Conversation, reloads and changing output cannot refill the send allowance. Pi's network retry policy remains independent.
 - When a completion check accepts the evidence but an earlier Goal's detached Todo remains open, changing reports or inspection results count toward the same retry limit. Before the hold, completing a step, receiving user input or finishing background work resets the count. The limit still applies to the remaining steps. During this check, `/goal pause` and `/goal resume` control the earlier Goal without replacing the current Todo. Once held, even closing the last step leaves automatic continuation on hold until `/goal resume`.
 - Permission failure reports remain available to the agent as diagnostic evidence. They do not pause Goal or require a one-turn `/goal resume` release. The agent can retry, wait, or continue other authorized work; tool and sandbox permissions remain enforced independently. Repeated unchanged work still reaches the ordinary no-progress hold. Legacy permission-paused goals resume normally with `/goal resume`.
 - An observable-progress stall state for active goals.
+
+### Scope and evidence for standalone Goals
+
+`get_goal` lists the accepted criteria, their sources and recent result references. Use `update_goal` with `status:"observe"` to link a pass or failure to a result on the current branch. The completion audit also checks any remaining Todo, linked ledger, and applicable workflow requirements. A reported account-isolation regression stays open until a later result verifies the affected account and the denied access.
+
+Use `status:"require"` with the exact source excerpt for a user correction or applicable loaded project rule. Use `status:"check"` before declared expansion, worker or background dispatch, or extra validation. A launch check authorizes the exact tool arguments once. A second action for the same criterion needs a new observed failure. The scope check verifies sources and declared actions. Existing permission checks still control operation execution, and ordinary shell commands retain their current behavior.
+
+Set `PI_BETTER_GOAL_SCOPE_MODE=compare` before starting Pi to inspect legacy and candidate automatic follow-up decisions without sending the scoped follow-up or admitting a new scoped launch. Comparison preserves the session records, launch receipts, and holds. Inspect existing receipts before switching back to enforcement.
 
 ## Goal & Todo in Harness
 

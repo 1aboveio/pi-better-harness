@@ -118,7 +118,13 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
     getGoal: async () => (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details,
     getTodo: async () => (await tools.get("get_todo").execute("get", {}, undefined, undefined, ctx)).details,
     releaseWorkflow: async () => (await tools.get("release_workflow").execute("release", {}, undefined, undefined, ctx)).details,
-    declareNextAction: (nextAction: string) => tools.get("update_goal").execute("continue", { status: "continue", nextAction }, undefined, undefined, ctx),
+    async declareNextAction(nextAction: string) {
+      const { scope } = (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details;
+      return tools.get("update_goal").execute("continue", { status: "continue", nextAction, scopeAction: {
+        kind: "validate", criterionId: scope.requirements[0].id, gap: "The checkout receipt is still missing.",
+        smallestAction: nextAction, returnCondition: "the checkout result is available for audit.",
+      } }, undefined, undefined, ctx);
+    },
     complete: (evidence?: { criterion: string; result: string }[]) => tools.get("update_goal").execute("complete", { status: "complete", evidence }, undefined, undefined, ctx),
     command: (args: string) => commands.get("goal").handler(args, ctx),
   };
@@ -201,8 +207,8 @@ for (const first of ["pause", "resume"] as const) {
     const after = await h.getTodo();
     assert.deepEqual(after.plan, before.plan);
     assert.deepEqual(after.goal, { ...before.outcome, goalId: id, status: "active" });
-    await h.update({ goal: { objective: "Deliver checkout and receipts" } });
-    assert.equal(h.outcome()?.objective, "Deliver checkout and receipts");
+    await assert.rejects(h.update({ goal: { objective: "Deliver checkout and receipts" } }), /changes the accepted Goal/);
+    assert.equal(h.outcome()?.objective, objective);
     assert.equal((await h.getGoal()).goal.objective, h.outcome()?.objective);
     assert.equal(h.goal()?.goalId, id);
   });
@@ -592,9 +598,9 @@ for (const harnessFirst of [false, true]) {
     assert.deepEqual(h.outcome(), { ...accepted, status: "active", goalId: goal!.goalId });
     assert.equal((await h.getTodo()).progress.completed, 1);
     assert.deepEqual(h.messages, [], "the current tool turn must not queue a duplicate kickoff");
-    await h.update({ outcome: { ...accepted, objective: "Ship checkout and refunds" } });
-    assert.equal(h.goal()?.goalId, goal!.goalId, "a refinement does not start a second Goal");
-    assert.equal(h.outcome()?.objective, "Ship checkout and refunds");
+    await assert.rejects(h.update({ outcome: { ...accepted, objective: "Ship checkout and refunds" } }), /changes the accepted Goal/);
+    assert.equal(h.goal()?.goalId, goal!.goalId);
+    assert.equal(h.outcome()?.objective, accepted.objective);
     assert.equal(h.entries.filter(e => e.customType === EXTENSION_NAME && e.data.kind === "set").length, 1);
     await h.command("complete");
     assert.equal(h.outcome()?.status, "complete", "the existing completion bridge remains authoritative");
@@ -1189,8 +1195,12 @@ test("evidence cannot complete a detached Goal with a required Todo", async t =>
 
 test("a legacy task switch keeps the original Goal's latest acceptance criteria on the branch", async t => {
   const h = await fixture(t);
-  await h.update({ outcome: accepted });
   const doneWhen = ["Checkout succeeds", "Receipt arrives"];
+  // Recreate the pre-scope branch records, including the earlier accepted revision.
+  await h.update({ outcome: accepted });
+  const scopeIndex = h.entries.findIndex(entry => entry.customType === "pi-better-goal:scope");
+  assert.ok(scopeIndex >= 0);
+  h.entries.splice(scopeIndex, 1);
   await h.update({ outcome: { ...accepted, doneWhen } });
   await h.restoreLegacyTaskSwitch({ objective: "Document refunds", doneWhen: ["Guide published"] },
     [{ step: "Publish guide", status: "pending" }]);

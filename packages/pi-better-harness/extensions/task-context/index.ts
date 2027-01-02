@@ -19,7 +19,7 @@ import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outc
 import { changeLedgerPreference, parseOutcomeTodoPreferences } from "./preferences.js";
 import { canRenderTaskRuntime, renderCompactTaskHeader, type CompactTaskHeader } from "./compact-task-header.js";
 import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
-import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
+import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, SCOPE_CHANGE_EVENT, type ScopeChangeRequest, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
 
 import {
   completedPlanClearDelay,
@@ -797,7 +797,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
     description: "Manage the accepted Goal, Todo, workflow canonical task plan, and optional durable long-term work ledger through one interface. Existing workflow and ledger revision checks apply.",
     promptSnippet: "Remember the accepted Goal and update Todo, workflow, or durable ledger progress",
     promptGuidelines: [
-      "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For example, verifying and configuring access means checking current permissions, making any necessary authorized change, and verifying that change. After saving, continue the work the user already authorized in this turn.",
+      "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For an already scoped Goal, bind a new authorized requirement with update_goal before adding it here. After saving, continue the work the user already authorized in this turn.",
       "Use update_todo with newTask:true and its goal when the user switches to unrelated work and the session has no unfinished Goal execution. Omit newTask for a correction or refinement of the same task. To switch away from a running, paused, or budget-limited Goal, ask the user to run /goal <objective> (/goal --replace <objective> in headless mode) or /goal clear.",
       "For a running Goal, call update_goal after verifying delivery. For a saved Goal, set goal.status to complete after verification.",
       "Use a Todo checklist when several meaningful milestones help track delivery. For generic plans, call update_todo as each step finishes, becomes blocked, or changes scope so the display stays current. Do not wait to batch several completions.",
@@ -872,6 +872,18 @@ function taskContextExtension(pi: ExtensionAPI): void {
       if (input.todo !== undefined && input.workflow !== undefined) throw new Error("Send either todo or workflow, not both.");
       let todoOwner = owner;
       const nextOutcome = input.goal ? prepareOutcome(outcome, input.goal, input.newTask) : null;
+      if (outcome?.goalId && !input.newTask && !owner && !activeRun && (nextOutcome || input.todo)) {
+        const difference = (left?: string[], right?: string[]) => (left ?? []).map(text => text.trim())
+          .filter(text => text && !(right ?? []).some(other => other.trim() === text));
+        const proposed = nextOutcome ?? outcome;
+        const change: ScopeChangeRequest = { goalId: outcome.goalId, objective: proposed.objective,
+          addedCriteria: difference(proposed.doneWhen, outcome.doneWhen), removedCriteria: difference(outcome.doneWhen, proposed.doneWhen),
+          removedBoundaries: difference(outcome.boundaries, proposed.boundaries),
+          addedOpenSteps: difference(input.todo?.filter(step => step.status !== "completed").map(step => step.step),
+            currentPlan?.steps.map(step => step.step)) };
+        pi.events.emit(SCOPE_CHANGE_EVENT, change);
+        if (change.refused) throw new Error(change.refused);
+      }
       if (!input.newTask) assertOutcomeCompletionAllowed(ctx, nextOutcome);
       if (nextOutcome?.goalId) {
         const goal = reconstructGoalSnapshot(ctx.sessionManager.getBranch());
@@ -1268,6 +1280,17 @@ function taskContextExtension(pi: ExtensionAPI): void {
       }
       return;
     }
+    if (request.action === "scope") {
+      if (!request.goalId || !sessionContext) return;
+      request.workflowOwnsPlan = !!(displayedWorkflowOwner || rushBinding || dynamic.run() || dynamic.pending());
+      if (outcome?.goalId !== request.goalId || request.workflowOwnsPlan) return;
+      const source = [...sessionContext.sessionManager.getBranch()].reverse().find(entry => entry.type === "custom" && entry.customType === OUTCOME_ENTRY &&
+        (entry.data as { outcome?: Outcome })?.outcome?.goalId === request.goalId);
+      request.scopeSourceRef = source?.id ?? request.goalId;
+      request.objective = outcome.objective;
+      request.doneWhen = outcome.doneWhen;
+      return;
+    }
     if (request.action === "audit") {
       if (request.goalId && sessionContext) {
         const entries = sessionContext.sessionManager.getBranch();
@@ -1293,6 +1316,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
       const state = request.goalId && sessionContext && readDynamic(sessionContext.sessionManager.getBranch(), request.goalId);
       if (state && "run" in state) {
         const run = state.run;
+        request.workflowOwnsPlan = true;
         request.openSteps = [...request.openSteps ?? [], ...openWork(run),
           ...(run.evidence ? [] : ["Finish the workflow with evidence for its objective"])];
         const originalCriteria = request.doneWhen?.length ? request.doneWhen

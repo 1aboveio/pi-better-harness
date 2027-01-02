@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { openKvSession } from "../../../scripts/performance/kv-session.mjs";
+import { startSharedEmbeddedBackground } from "../../pi-better-server/src/runtime/embedded.ts";
+import { socketPathFor } from "../../pi-better-server/src/runtime/work-client.mjs";
+import { foregroundProfile } from "../../pi-better-subagents/shared-runtime-profile.ts";
+import { startWorkRuntimeFixture } from "../../pi-better-subagents/tests/work-runtime-fixture.mjs";
+
+for (const backend of ["embedded", "direct", "managed"]) {
+  test(`${backend}: standalone Goal retains original scope and mandatory isolation through live updates`, { timeout: 35_000 }, async t => {
+    let profile, daemon;
+    const objective = "Save the nickname and verify it survives refresh";
+    const fixture = await openKvSession(t, "openai-responses", {
+      settings: { runtime: { executionMode: backend === "embedded" ? "auto" : backend } },
+      async configure({ agentDir, cwd }) {
+        writeFileSync(join(cwd, "refresh.txt"), "Owner refresh: Nikki\n");
+        profile = foregroundProfile(agentDir);
+        if (backend === "embedded") {
+          delete process.env.PI_SUBAGENT_DURABLE_DIR;
+          profile.offerEmbedded({ start: () => startSharedEmbeddedBackground(agentDir, { sharedSubagents: true, ordinarySubagents: true }) });
+          return () => profile.stopEmbedded();
+        }
+        if (backend === "managed") {
+          daemon = await startWorkRuntimeFixture();
+          return daemon;
+        }
+      },
+    });
+    const assertBackend = snapshot => {
+      assert.deepEqual(snapshot.backends, { backgroundTasks: backend, subagents: backend });
+      if (daemon) assert.equal(socketPathFor(snapshot.managed.owner.serverDir), daemon.socketPath);
+      if (backend === "embedded") assert.ok(profile.servingEmbedded()?.instanceId);
+    };
+    assertBackend(await profile.start());
+    const { session, call, queueTool, capture } = fixture;
+    const update = args => call("update_goal", args);
+    const inspect = async () => (await call("get_goal", {})).details;
+    const read = async (path, prompt) => {
+      queueTool("read", { path });
+      await capture(path, () => session.prompt(prompt), 2);
+      const result = session.sessionManager.getBranch().findLast(entry => entry.type === "message" &&
+        entry.message.role === "toolResult" && entry.message.toolName === "read");
+      assert.equal(result.message.isError, false);
+      return result.id;
+    };
+    const observe = (criterionId, evidenceRef, excerpt) => update({ status: "observe", observation: { criterionId, evidenceRef, excerpt, outcome: "passed" } });
+
+    await capture("start an ordinary Goal", () => session.prompt(`/goal ${objective}`));
+    const { scope: startup } = await inspect();
+    assert.deepEqual(startup.requirements.map(item => item.text), [objective]);
+    assert.equal((await update({ status: "complete" })).details.ok, false);
+
+    const drift = "Migrate every test to a new framework";
+    await assert.rejects(call("update_todo", { goal: { objective, doneWhen: [drift] } }), /changes the accepted Goal/);
+    const refreshRef = await read("refresh.txt", "Check the refreshed nickname.");
+    assert.equal((await observe("objective", refreshRef, "Owner refresh: Nikki")).details.ok, true);
+    const proposal = { kind: "validate", criterionId: "objective", gap: "Raise coverage", smallestAction: drift, returnCondition: "the migration passes" };
+    assert.match((await update({ status: "continue", nextAction: drift, scopeAction: proposal })).content[0].text, /passing observation/);
+    await assert.rejects(call("update_todo", { todo: [{ step: drift, status: "pending" }] }), /passing observations/);
+
+    const path = join(session.sessionManager.getCwd(), "refresh.txt");
+    writeFileSync(path, "Owner refresh: Nikki\nOther account: Nikki\n");
+    const leakRef = await read("refresh.txt", "Check the affected account boundary.");
+    assert.equal((await update({ status: "require", scopeSource: { kind: "isolation", ref: leakRef, excerpt: "Other account: Nikki",
+      appliesBecause: "The changed nickname read also exposes it to another account." } })).details.ok, true);
+    const blocked = await update({ status: "complete" });
+    assert.equal(blocked.details.ok, false);
+    assert.match(blocked.details.missing.join(" "), /other accounts are denied/);
+    assert.equal((await observe("account-isolation", refreshRef, "Owner refresh: Nikki")).details.ok, false);
+
+    writeFileSync(path, "Owner refresh: Nikki\nOther account: denied\n");
+    const repairedRef = await read("refresh.txt", "Recheck both accounts after the fix.");
+    assert.equal((await observe("account-isolation", repairedRef, "Other account: denied")).details.ok, true);
+    assertBackend(profile.snapshot());
+    assert.equal((await inspect()).continuation?.wake?.sends ?? 0, 0);
+    assert.equal((await update({ status: "complete" })).details.ok, true);
+    assert.equal((await inspect()).goal.status, "complete");
+
+    if (backend === "direct") {
+      const migration = "Migrate checkout tests to the new framework";
+      await capture("start explicitly requested migration", () => session.prompt(`/goal ${migration}`));
+      assert.deepEqual((await inspect()).scope.requirements.map(item => item.text), [migration]);
+      assert.deepEqual((await update({ status: "complete" })).details.missing, [migration]);
+      const correction = "Also verify that receipt tests still pass after the migration.";
+      await capture("user authorizes another criterion", () => session.prompt(correction));
+      const report = await call("get_goal", {});
+      const userRef = JSON.parse(report.content.at(-1).text).userInputRefs.at(-1);
+      const source = { kind: "user", ref: userRef, excerpt: correction, appliesBecause: "The user added a migration check." };
+      assert.equal((await update({ status: "require", scopeSource: { ...source, excerpt: "Raise all coverage to 100%." } })).details.ok, false);
+      assert.equal((await update({ status: "require", scopeSource: source })).details.ok, true);
+      const claim = await update({ status: "complete", evidence: [{ criterion: correction, result: "All tests pass" }] });
+      assert.deepEqual(claim.details.missing, [migration, correction]);
+      writeFileSync(join(session.sessionManager.getCwd(), "migration.txt"), "Checkout suite: new framework, all requested cases pass\nReceipt tests pass\n");
+      const migrationRef = await read("migration.txt", "Verify the requested migration.");
+      assert.equal((await observe("objective", migrationRef, "Checkout suite: new framework, all requested cases pass")).details.ok, true);
+      const receiptId = (await inspect()).scope.requirements.find(item => item.text === correction).id;
+      assert.deepEqual((await update({ status: "complete" })).details.missing, [correction]);
+      assert.equal((await observe(receiptId, migrationRef, "Receipt tests pass")).details.ok, true);
+      assert.equal((await update({ status: "complete" })).details.ok, true);
+    }
+  });
+}

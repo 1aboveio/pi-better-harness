@@ -6,8 +6,8 @@ import extension, { loadGoalExtension, toolContext } from "./extension-fixture.j
 import { currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
 import { TASK_CONTEXT_EVENT } from "../src/task-context.js";
 
-async function session(t: TestContext, name = "owner", factory = extension) {
-  const entries: unknown[] = [];
+async function session(t: TestContext, name = "owner", factory = extension, saved?: unknown[]) {
+  const entries: unknown[] = saved?.slice() ?? [];
   const handlers = new Map<string, Function>();
   const tools = new Map<string, ToolDefinition>();
   const events = new EventEmitter();
@@ -25,7 +25,7 @@ async function session(t: TestContext, name = "owner", factory = extension) {
   const fire = (key: string, payload: unknown = {}) => handlers.get(key)!(payload, ctx);
   t.after(async () => { await fire("session_shutdown"); });
   await fire("session_start");
-  await fire("goal", "Diagnose a failure");
+  if (!saved) await fire("goal", "Diagnose a failure");
   const id = currentGoalSnapshot(ctx)!.goalId;
   const settle = async (value: string) => {
     await fire("agent_end", { messages: [{ role: "toolResult", toolName: "codemode", content: [{ type: "text", text: value }] }] });
@@ -33,9 +33,61 @@ async function session(t: TestContext, name = "owner", factory = extension) {
     t.mock.timers.tick(610_000);
     await new Promise<void>(resolve => setImmediate(resolve));
   };
-  return { sends, fire, settle, events, state: () => currentContinuationState(ctx, id),
-    declare: (nextAction: string) => tools.get("update_goal")!.execute("next", { status: "continue", nextAction }, undefined, undefined, toolContext(ctx)) };
+  return { sends, fire, settle, events, entries, state: () => currentContinuationState(ctx, id), goal: () => currentGoalSnapshot(ctx),
+    update: (input: unknown) => tools.get("update_goal")!.execute("scope", input, undefined, undefined, toolContext(ctx)),
+    declare: (nextAction: string) => tools.get("update_goal")!.execute("next", { status: "continue", nextAction,
+      scopeAction: { kind: "validate", criterionId: "objective", gap: "The failed build has not been inspected.",
+        smallestAction: nextAction, returnCondition: "the failed build output identifies the failing step." },
+    }, undefined, undefined, toolContext(ctx)) };
 }
+
+test("scope comparison replays the launch decision without dispatch and preserves a paused Goal and its receipt", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const enforced = await session(t);
+  await enforced.fire("agent_start");
+  await enforced.declare("Read the failing build log");
+  await enforced.settle("Build failed");
+  assert.equal(enforced.state()?.wake?.sends, 1);
+  await enforced.fire("goal", "pause");
+  const { default: compare } = await loadGoalExtension({ PI_BETTER_GOAL_SCOPE_MODE: "compare" });
+  const replay = await session(t, "owner", compare, enforced.entries);
+  const before = replay.entries.length;
+  const launch = { toolName: "bg_task_spawn", input: { command: "true" } };
+  assert.match((await replay.fire("tool_call", launch)).reason, /read-only/);
+  assert.equal(replay.goal()?.status, "paused");
+  assert.deepEqual(replay.state()?.wake?.used, ["declared"]);
+  assert.equal(replay.state()?.wake?.sends, 1);
+  assert.equal(replay.entries.length, before);
+  await replay.settle("Same build result");
+  assert.deepEqual(replay.sends, []);
+
+  const fresh = await session(t, "other", compare);
+  const entries = fresh.entries.length;
+  const invalid = await fresh.update({ status: "continue", nextAction: "Migrate test framework" });
+  assert.match(JSON.stringify(invalid.content), /legacy would allow.*Candidate:/);
+  const valid = await fresh.declare("Read the failing build log");
+  assert.match(JSON.stringify(valid.content), /legacy would allow.*Candidate: allow/);
+  assert.equal(fresh.entries.length, entries, "comparison writes no action or receipt");
+  await fresh.settle("Build failed");
+  assert.equal(fresh.sends.length, 1, "only the original kickoff ran");
+});
+
+test("a launch admission is bound to its arguments and consumed once without running the command", async t => {
+  const h = await session(t);
+  await h.fire("agent_start");
+  const scopeAction = { kind: "dispatch", criterionId: "objective", gap: "The failing exit path has not been verified.",
+    smallestAction: "Run the existing build check in the background once", returnCondition: "the build result is recorded",
+    dispatch: { tool: "bg_task_spawn", arguments: { command: "true" } } };
+  const launch = { toolName: "bg_task_spawn", input: { command: "true" } };
+  assert.equal((await h.fire("tool_call", launch)).block, true);
+  assert.deepEqual((await h.update({ status: "check", scopeAction })).details, { ok: true });
+  assert.equal((await h.fire("tool_call", { ...launch, input: { command: "false" } })).block, true);
+  assert.equal(await h.fire("tool_call", launch), undefined);
+  assert.equal((await h.fire("tool_call", launch)).block, true);
+  const another = await h.update({ status: "check", scopeAction: { ...scopeAction, kind: "validate", dispatch: undefined,
+    smallestAction: "Set up a second checks environment" } });
+  assert.match(JSON.stringify(another.content), /already has an admitted action/);
+});
 
 test("idle alone cannot restart a Goal, manual recovery and a declared action each run once", async t => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });

@@ -151,7 +151,7 @@ function createTaskContextHarness(options: {
 }
 
 function latestRequest(harness: ReturnType<typeof createTaskContextHarness>): TaskContextRequest {
-  const request = harness.requests.at(-1);
+  const request = [...harness.requests].reverse().find(request => request.action !== "scope");
   assert.ok(request, "expected one task-context request");
   return request;
 }

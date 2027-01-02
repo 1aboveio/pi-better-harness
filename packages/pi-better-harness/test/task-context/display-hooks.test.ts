@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, TuiAltScreen, VStack, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import { createGoalSnapshot, goalSetEntry, goalWithStatus } from "pi-better-goal/src/goal-state.ts";
+import { GOAL_PANEL_START_EVENT } from "pi-better-goal/src/task-context.ts";
 import goalExtension from "../../../pi-better-goal/src/index.js";
 import extension from "../../extensions/task-context/index.js";
 import { planSetEntry, replacePlan } from "../../extensions/task-context/plan-state.js";
@@ -160,6 +161,8 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   const screen = () => f.render().join("\n");
   assert.deepEqual(f.render(), []);
   await goalCommand("Ship checkout");
+  await runHook("agent_start");
+  await runHook("agent_settled");
   await todo({ todo: [{ step: "Run smoke test", status: "in_progress" }] });
   const workLeaf = manager.getLeafId()!;
   assert.match(screen(), /goal active\s+0:00/);
@@ -179,7 +182,12 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   await assert.rejects(todo({ todo: [{ id: "check", step: "Invalid step", status: "completed", dependsOn: ["missing"] }] }), /missing|unknown/i);
   assert.match(screen(), /Run smoke test/);
   assert.doesNotMatch(screen(), /Invalid step/);
-  await todo({ goal: { objective: "Checkout with receipts" }, todo: [{ step: "Verify receipt", status: "in_progress" }] });
+  const edit = { action: "edit", sessionId: manager.getSessionId(), handled: false,
+    goalId: (await f.tools.get("get_goal").execute("get", {}, undefined, undefined, f.ctx)).details.goal.goalId,
+    value: "Checkout with receipts" };
+  f.events.emit(GOAL_PANEL_START_EVENT, edit);
+  assert.equal(edit.handled, true);
+  await todo({ todo: [{ step: "Verify receipt", status: "in_progress" }] });
   assert.match(screen(), /Checkout with receipts/);
   assert.match(screen(), /Verify receipt/);
   await goalCommand("pause");
