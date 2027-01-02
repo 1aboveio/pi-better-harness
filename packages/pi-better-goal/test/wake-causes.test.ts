@@ -4,6 +4,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import extension, { loadGoalExtension, toolContext } from "./extension-fixture.js";
 import { continuationStateEntry, createContinuationState, currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
+import { GOAL_DECISION_ENTRY, readGoalDecision, replayGoalDecision } from "../src/decision.js";
 import { TASK_CONTEXT_EVENT } from "../src/task-context.js";
 import { checkTodoScope, createScope, recordAction, recordObservation, reviseObjective, SCOPE_ENTRY } from "../src/scope.js";
 import { EXTENSION_NAME } from "../src/types.js";
@@ -36,6 +37,7 @@ async function session(t: TestContext, name = "owner", factory = extension, save
     await new Promise<void>(resolve => setImmediate(resolve));
   };
   return { sends, fire, settle, events, entries, state: () => currentContinuationState(ctx, id), goal: () => currentGoalSnapshot(ctx),
+    decision: () => readGoalDecision({ events } as unknown as ExtensionAPI, ctx),
     update: (input: unknown) => tools.get("update_goal")!.execute("scope", input, undefined, undefined, toolContext(ctx)),
     declare: (readPath: string) => tools.get("update_goal")!.execute("next", { status: "continue", nextAction: `Read ${readPath}`,
       scopeAction: { kind: "validate", criterionId: "objective", gap: "The failed build has not been inspected.",
@@ -112,10 +114,40 @@ test("a validation label recorded by an earlier build can neither bind Todo nor 
       sends: 0, used: [], nextAction: migration, nextActionScope: { revision: 1, criterionId: "objective" },
     } }) });
   const restored = await session(t, "owner", extension, old.entries);
+  for (const view of [restored.decision(), replayGoalDecision(old.entries as Parameters<typeof replayGoalDecision>[0])?.decision]) {
+    assert.equal(view?.actionKey, undefined);
+    assert.doesNotMatch(view!.nextAction, /new framework/);
+  }
   await restored.settle("No build result yet");
   assert.deepEqual(restored.sends, []);
   assert.equal(restored.state()?.wake?.sends, 0);
   assert.deepEqual((await restored.declare("build.log")).details, { ok: true });
+});
+
+test("scope decisions keep a valid follow-up ready until its criterion has fresh passing evidence", async t => {
+  const started = await session(t);
+  const h = await session(t, "owner", extension, started.entries);
+  assert.deepEqual((await h.declare("build.log")).details, { ok: true });
+  const ready = h.decision();
+  assert.equal(ready?.actionKey, "declared");
+  assert.equal(ready?.nextAction, "Read build.log");
+
+  const { default: compare } = await loadGoalExtension({ PI_BETTER_GOAL_SCOPE_MODE: "compare" });
+  const compared = await session(t, "owner", compare, h.entries);
+  assert.equal(compared.decision()?.actionKey, undefined);
+  assert.deepEqual(compared.sends, []);
+
+  h.entries.push({ type: "message", id: "build", message: { role: "toolResult", toolName: "read",
+    content: [{ type: "text", text: "Build verified" }] } });
+  assert.deepEqual((await h.update({ status: "observe", observation: {
+    criterionId: "objective", evidenceRef: "build", excerpt: "Build verified", outcome: "passed",
+  } })).details, { ok: true });
+  const branch = h.entries as Parameters<typeof replayGoalDecision>[0];
+  const lastDecision = branch.slice().reverse().find(entry => entry.customType === GOAL_DECISION_ENTRY);
+  assert.equal(h.decision()?.actionKey, undefined);
+  assert.equal(replayGoalDecision(branch)?.decision.actionKey, undefined);
+  // A session can stop after persisting proof but before writing the updated decision.
+  assert.equal(replayGoalDecision(branch.filter(entry => entry !== lastDecision))?.decision.actionKey, undefined);
 });
 
 test("an objective edit needs new evidence while keeping the stable criterion ID", () => {

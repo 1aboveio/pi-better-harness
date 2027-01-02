@@ -71,6 +71,7 @@ for (const backend of ["embedded", "direct", "managed"]) {
         smallestAction: step, returnCondition: "coverage is reported", verification: { readPath } } });
       const support = { id: "coverage", step, status: "pending" };
       await call("update_todo", { todo: [support] });
+      assert.ok((await inspect()).decision.actions.every(action => !action.task.includes(readPath)));
       await assert.rejects(call("update_todo", { todo: [support,
         { step: objective, status: "pending", dependsOn: [support.id] }] }), /cannot depend on an optional verification step/);
       const before = await update({ status: "complete" });

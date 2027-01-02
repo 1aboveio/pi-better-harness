@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AssistantMessage, Context, Model, Api, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { describeGoalDecision, type GoalDecision } from "pi-better-goal/src/decision.ts";
 
 export const ENTRY = "pi-better-session-recap";
 export const DEFAULT_PROMPT = [
@@ -105,13 +106,15 @@ export async function summarize(
   signal: AbortSignal,
   goalStatus?: string,
   interrupted = false,
+  decision?: GoalDecision,
 ) {
   if (!supportsRecap(ctx)) return;
   const model = ctx.modelRegistry.find(answer.message.provider, answer.message.model);
   if (!model) return;
   const transport = ctx.modelRegistry as typeof ctx.modelRegistry & Transport;
   const instructions = [prompt, FORMAT];
-  if (goalStatus) instructions.push(`The Goal is now ${goalStatus}. No workers are running. Report only outcomes supported by the conversation.`);
+  if (decision) instructions.push(`The Goal execution decision is recorded separately in this Recap. Use it as context without rewriting it. Report only outcomes supported by the conversation.\n${describeGoalDecision(decision).join("\n")}`);
+  else if (goalStatus) instructions.push(`The Goal is now ${goalStatus}. No workers are running. Report only outcomes supported by the conversation.`);
   if (interrupted) instructions.push("The turn was interrupted. Report partial progress as unfinished.");
   const result = await transport
     .streamSimple(

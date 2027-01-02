@@ -19,12 +19,12 @@ const labels = {
   budgetLimited: "Budget reached", held: "On hold",
 };
 
-export function renderGoalBar(bar: GoalBar, width: number, theme: PlanRenderTheme): string[] {
+export function renderGoalBar(bar: GoalBar, width: number, theme: PlanRenderTheme, executionState?: string): string[] {
   const { status, clock, decisions } = bar;
   const complete = status === "complete";
   const active = status === "active";
   const lines: string[] = [];
-  const state = active && bar.waiting ? "Waiting for you" : labels[status];
+  const state = executionState ?? (active && bar.waiting ? "Waiting for you" : labels[status]);
   const title = theme.fg("accent", "goal") + "  " + theme.fg(complete ? "success" : active && !bar.waiting ? "accent" : "warning", state);
   const actions: [GoalAction, string][] = [];
   if (!complete) actions.push(["mode", bar.auto ? "✈ Autopilot ▾" : "Ask me ▾"]);

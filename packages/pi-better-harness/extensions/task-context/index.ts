@@ -1,7 +1,7 @@
 import { withHarnessCommands } from "../settings/commands.ts";
 import { supportsPromptSections, type PromptSectionTarget } from "../execution-policy.js";
 import { registerDynamicWorkflow } from "./dynamic-workflow-runtime.js";
-import { openWork, readDynamic } from "./dynamic-workflow.js";
+import { openWork, phase, readDynamic } from "./dynamic-workflow.js";
 import type { WorkflowFrame } from "./workflow-view.js";
 import { describeRun, renderDynamicFrame } from "./dynamic-workflow-view.js";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -13,6 +13,8 @@ import { initializeNavigatorPanels, setNavigatorPanel } from "../shared-navigato
 import { commandAvailable } from "pi-better-goal/src/command-binding.ts";
 import { currentWorkflowOwner, restoredWorkflowMatches, workflowOwnerFromSkill } from "pi-better-goal/src/workflow.ts";
 import { reconstructDisplayGoal, reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
+import { GOAL_DECISION_CHANGED, GOAL_DECISION_WORK, GOAL_DECISION_WORK_CHANGED, readGoalDecision,
+  type DecisionWorkRequest, type GoalActionView } from "pi-better-goal/src/decision.ts";
 import { createDisplayBranch } from "pi-better-goal/src/display-branch.ts";
 import { formatClockDuration, goalTiming } from "pi-better-goal/src/goal-clock.ts";
 import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outcome, type OutcomeInput } from "./outcome-state.js";
@@ -331,6 +333,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
   const refresh = (force = false): void => {
     displayRevision++;
     refreshWidget?.(force);
+    if (sessionContext) pi.events.emit(GOAL_DECISION_WORK_CHANGED, sessionContext.sessionManager);
   };
   const modeListeners = [
     pi.events.on("harness-user-proxy:recorded", event => {
@@ -553,6 +556,40 @@ function taskContextExtension(pi: ExtensionAPI): void {
   const dynamic = registerDynamicWorkflow(pi, ctx => workflowPlanOwner(ctx) ?? workflowBinding(ctx.sessionManager.getBranch())?.owner ?? null,
     () => { syncTools(); refresh(true); });
 
+  const unsubscribeDecisionWork = pi.events.on(GOAL_DECISION_WORK, value => {
+    const request = value as DecisionWorkRequest;
+    if (request?.session !== sessionContext?.sessionManager || !request.goalId) return;
+    const run = !rushBinding && !displayedWorkflowOwner ? dynamic.run() : undefined;
+    if (request.goalId !== (run?.goalId ?? outcome?.goalId)) return;
+    const actions: GoalActionView[] = [];
+    if (run) {
+      for (const step of run.steps) {
+        const state = phase(run, step);
+        if (state === "complete" || state === "standby") continue;
+        actions.push({ task: `${step.id} ${step.title}`, reason: state,
+          nextAction: state === "failed" ? "Inspect the failed step before retrying." : state === "ready" ? "Advance this workflow step." : "Check its dependencies or worker result." });
+      }
+    } else if (rushPlan) {
+      for (const row of rushPlan.issues) {
+        if (["succeeded", "cancelled", "canceled"].includes(row.status)) continue;
+        actions.push({ task: `#${row.id} ${row.title}`, reason: row.note || `${row.status} · ${row.stage}`,
+          nextAction: row.dependsOn.length ? `Check prerequisites ${row.dependsOn.map(id => `#${id}`).join(", ")}.` : "Inspect the original workflow action." });
+      }
+    } else if (currentPlan) {
+      for (const step of currentPlan.steps) {
+        if (step.status === "completed" || step.verificationSupport) continue;
+        actions.push({ task: step.id ? `${step.id} ${step.step}` : step.step, reason: step.status,
+          nextAction: step.status === "blocked" ? "Check what blocks this Todo step." : "Continue this Todo step when its dependencies are ready." });
+      }
+    }
+    const task = currentPlan && outcome?.status === "active" && !run && !rushBinding && !displayedWorkflowOwner && !dynamic.pending()
+      ? { action: "continuation" as const, ...projectPlanContinuation(currentPlan) } : undefined;
+    request.work = { actions, task };
+  });
+  const unsubscribeDecision = pi.events.on(GOAL_DECISION_CHANGED, session => {
+    if (session === sessionContext?.sessionManager) refreshWidget?.(true);
+  });
+
   const projectDisplay = (branch: DisplayBranch) => {
     const { goal, owner, binding } = branch;
     const hasWorkflow = !!(displayedWorkflowOwner || rushBinding);
@@ -721,6 +758,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
               runtime: boundGoal ? goalHeaderRuntime(boundGoal)
                 : saved ? { status: saved.status === "active" ? "saved" : saved.status } : undefined,
               ledger: snapshot.ledger,
+              decision: boundGoal ? readGoalDecision(pi, ctx, boundGoal.goalId) : undefined,
             };
             const target = snapshot.startTarget;
             const ready = target?.status === "active" && !target.goalId && (!goal || goal.status === "complete");
@@ -752,7 +790,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
               if (renderedRun !== run.id) selectedStep = undefined;
               renderedRun = run.id;
               workflowFrame = renderDynamicFrame(run, width, theme, snapshot.expanded, {
-                disclosure, ledger: header.ledger, runtime: boundGoal ? goalHeaderRuntime(boundGoal) : undefined,
+                disclosure, ledger: header.ledger, runtime: boundGoal ? goalHeaderRuntime(boundGoal) : undefined, decision: header.decision,
                 goalBar: boundGoal ? header.goalBar : undefined,
               }, selectedStep, previewShare);
               return workflowFrame.lines;
@@ -1517,6 +1555,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
     if (typeof unsubscribeWorkflow === "function") unsubscribeWorkflow();
     if (typeof unsubscribeSettings === "function") unsubscribeSettings();
     if (typeof unsubscribeTask === "function") unsubscribeTask();
+    if (typeof unsubscribeDecision === "function") unsubscribeDecision();
+    if (typeof unsubscribeDecisionWork === "function") unsubscribeDecisionWork();
     invalidateWidget?.();
     invalidateWidget = undefined;
     refreshWidget = undefined;

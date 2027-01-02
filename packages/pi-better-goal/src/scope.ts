@@ -1,6 +1,7 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { Type, type Static } from "typebox";
+import type { WakeState } from "./wake.js";
 
 export const SCOPE_ENTRY = "pi-better-goal:scope";
 export const SCOPE_INPUT_ENTRY = "pi-better-goal:scope-input";
@@ -156,7 +157,7 @@ export function createScope(goalId: string, objective: string, accepted?: { done
     : [{ id: "objective", text: objective, sourceRef: accepted?.sourceRef ?? goalId }] };
 }
 
-export function readScope(entries: readonly SessionEntry[], goalId: string): GoalScope | undefined {
+export function readScope(entries: readonly { type: string; customType?: string; data?: unknown }[], goalId: string): GoalScope | undefined {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
     if (entry?.type !== "custom" || entry.customType !== SCOPE_ENTRY) continue;
@@ -286,6 +287,18 @@ function verificationAction(verification?: ScopeAction["verification"]): string 
 export function matchesValidation(criterion: string, action: Pick<ScopeAction, "smallestAction" | "verification">): boolean {
   const expected = action.verification ? verificationAction(action.verification) : criterion;
   return action.smallestAction.trim() === expected;
+}
+
+export function canUseDeclaredAction(scope: GoalScope | undefined, wake: WakeState | undefined, compare: boolean): boolean {
+  if (!wake?.nextAction) return false;
+  if (!scope) return true;
+  const binding = wake.nextActionScope;
+  if (compare || !binding || binding.revision !== scope.revision) return false;
+  const item = scope.requirements.find(item => item.id === binding.criterionId);
+  if (!item || hasPassingObservation(item) || item.observation?.evidenceRef !== binding.evidenceRef) return false;
+  const action = scope.actions.find(action => action.criterionId === binding.criterionId &&
+    action.evidenceRef === binding.evidenceRef && action.smallestAction.trim() === wake.nextAction);
+  return !!action && (action.kind === "expand" || action.kind === "validate" && matchesValidation(item.text, action));
 }
 
 export function checkScopeAction(scope: GoalScope, action?: ScopeAction): string | undefined {
