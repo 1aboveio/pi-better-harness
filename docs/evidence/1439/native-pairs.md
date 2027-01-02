@@ -159,9 +159,10 @@ the pinned Linux b7550 engine, the checked-in `scripts/performance/installed-kv-
 and the original A workload with a Linux instrumentation adapter and the frozen
 policy. The Harness version changes from
 0.87.2 in A's lockfile to 0.87.3 in B's. Each lock has its own fixed digest.
-B must match the previous PR's package tree, with two exceptions. The Harness
-manifest may change only its version, and the four Windows detached-cleanup
-fixtures from #1476 must match the blobs and modes in `5e215c6a`. The runner
+B must match the previous PR's package tree outside the exact allowances. The
+Harness manifest may change only its version, the four Windows detached-cleanup
+fixtures must match `5e215c6a`, and the Managed pressure test fixture must match
+`5ae66850`. Both fixture allowances compare Git blobs and modes. The runner
 checks both CLI files against their
 A source blobs before clearing the executable bits added by npm in the
 workload checkout.
@@ -187,6 +188,23 @@ The earlier Linux `stories260K.gguf` run timed out in its first A/A prefill at
 6,144 of 20,620 tokens against the 15-second owner deadline. The Linux fixture
 uses the same deadlines, frozen budgets, and 40-pair campaigns. Retain the failed
 run and the original macOS workload results independently of this protocol.
+
+The full Linux A/A at `6bc24ab3` failed three reply ceilings. The subsequent
+diagnostic pair captured two ledger syncs totaling 181.211 ms in a 202.248 ms
+restarted reply on the runner temp disk. The diagnostic counts as zero
+qualification pairs. The full rehearsal uses `/mnt` for owned trial state and
+keeps the installs, engine and evidence on the runner temp volume. It requires
+`/mnt` to be a canonical ext4 or XFS mount backed by a different whole block
+disk from the runner temp volume. It verifies partition ancestry and records
+both mounts, whole-disk identities and the allocated path in
+`storage-topology.json`. A missing or unsuitable mount stops preflight.
+
+Each serial trial recreates an empty mode-700 state base at the same pathname
+inside the private allocation so the prompt's workspace path stays stable. The
+hosted job prefers allocation as the runner. On the standard GitHub-hosted
+Ubuntu image, the only privileged operations allowed are creating and assigning
+one private directory directly under root-owned `/mnt`. The daemon, inference
+and workload run as the runner with the original SQLite durability settings.
 
 All 40 fresh A/A pairs must calibrate before B is installed or measured. A
 startup failure, missing sample, crossing interval, or exceeded ceiling leaves
@@ -222,7 +240,9 @@ is temporary. Remove its workflow after retaining the proof and before
 squashing the PR. Use the retained exact revision for later local replay. On a
 quiet Ubuntu 24.04 x64 machine with Node 24.14.1 and `origin/main` containing
 the recorded ancestor, check out the restored head and use a fresh short
-private directory.
+private directory on a different disk from `/mnt`. For local replay use a
+supported `/mnt` that the replay user can already write, and compare the recorded
+topology before using the results.
 
 ```sh
 git switch --detach local-native-proof-1467

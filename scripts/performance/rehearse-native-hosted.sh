@@ -76,6 +76,89 @@ restore_workload_modes() {
   printf 'Verified A blob and cleared executable bits for %s\n' "${cli_paths[@]}"
 }
 
+storage_mount() {
+  local path=$1 mount device sysfs disk disk_device
+  mount=$(findmnt --json --target "$path" --output ID,TARGET,SOURCE,FSTYPE,MAJ:MIN,UUID) || {
+    printf 'Could not read mount topology for %s.\n' "$path" >&2
+    return 1
+  }
+  mount=$(jq -ce '.filesystems | select(length == 1) | .[0] | select(.fstype == "ext4" or .fstype == "xfs")' <<<"$mount") || {
+    printf 'Expected one ext4 or XFS disk-backed mount for %s.\n' "$path" >&2
+    return 1
+  }
+  device=$(jq -er '."maj:min" | select(test("^[0-9]+:[0-9]+$"))' <<<"$mount") || return
+  if [[ $(stat -c '%Hd:%Ld' -- "$path") != "$device" ]]; then
+    printf 'Mount device disagrees with stat for %s.\n' "$path" >&2
+    return 1
+  fi
+  sysfs=$(realpath -e -- "/sys/dev/block/$device") || {
+    printf 'No kernel block device %s for %s.\n' "$device" "$path" >&2
+    return 1
+  }
+  disk=$sysfs
+  if [[ -f $sysfs/partition ]]; then disk=${sysfs%/*}; fi
+  # Compare whole disks. A different partition or mount of the same disk is insufficient.
+  if [[ $disk != /sys/devices/* || $disk == /sys/devices/virtual/* ]] || ! grep -qx 'DEVTYPE=disk' "$disk/uevent"; then
+    printf 'Expected a directly attached block disk for %s.\n' "$path" >&2
+    return 1
+  fi
+  disk_device=$(<"$disk/dev") || return
+  [[ $disk_device =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  jq -c --arg path "$path" --arg sysfs "$disk" --arg device "$disk_device" \
+    '. + {path:$path, disk:{sysfs:$sysfs, device:$device}}' <<<"$mount"
+}
+
+prepare_state() {
+  local runner_temp=$1 temp_mount state_mount allocated_mount uid
+  uid=$(id -u) || return
+  if [[ $uid == 0 || $(realpath -e -- /mnt) != /mnt ]]; then
+    printf 'Expected an unprivileged runner and a canonical /mnt.\n' >&2
+    return 1
+  fi
+  runner_temp=$(realpath -e -- "$runner_temp") || return
+  temp_mount=$(storage_mount "$runner_temp") || return
+  state_mount=$(storage_mount /mnt) || return
+  printf '%s\n' "$temp_mount" "$state_mount"
+  if ! jq -es '.[1].target == "/mnt" and .[0].disk.device != .[1].disk.device and
+    .[0].disk.sysfs != .[1].disk.sysfs' <<<"$temp_mount"$'\n'"$state_mount" >/dev/null; then
+    printf 'Expected /mnt on a separate block disk from the runner temporary directory.\n' >&2
+    return 1
+  fi
+  if [[ -w /mnt ]]; then
+    state_home=$(mktemp -d -- /mnt/n1439.XXXXXXXX) || return
+  else
+    # Only the standard hosted job may allocate directly inside its root-owned mount.
+    if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
+      ${RUNNER_OS:-} != Linux || ${RUNNER_ARCH:-} != X64 || ${ImageOS:-} != ubuntu24 ||
+      ${GITHUB_REPOSITORY:-} != 1aboveio/pi-better-harness || ${GITHUB_EVENT_NAME:-} != pull_request ||
+      ${GITHUB_JOB:-} != native-linux || $(id -un) != runner || $(stat -c '%u:%a' -- /mnt) != 0:755 ]]; then
+      printf 'Cannot allocate private storage under /mnt as the runner.\n' >&2
+      return 1
+    fi
+    state_home=$(/usr/bin/sudo -n -- /usr/bin/mktemp -d -- /mnt/n1439.XXXXXXXX) || return
+    if [[ ! $state_home =~ ^/mnt/n1439\.[[:alnum:]]{8}$ || -L $state_home ||
+      $(stat -c '%u:%a' -- "$state_home") != 0:700 ]]; then
+      printf 'Unexpected allocation from hosted /mnt.\n' >&2
+      return 1
+    fi
+    /usr/bin/sudo -n -- /usr/bin/chown --no-dereference -- runner "$state_home" || return
+  fi
+  if [[ ! $state_home =~ ^/mnt/n1439\.[[:alnum:]]{8}$ || $(realpath -e -- "$state_home") != "$state_home" ||
+    $(stat -c '%u:%a' -- "$state_home") != "$uid:700" ]]; then
+    printf 'Expected a fresh private runner-owned state directory on /mnt.\n' >&2
+    return 1
+  fi
+  allocated_mount=$(storage_mount "$state_home") || return
+  if [[ $allocated_mount != "$(jq -c --arg path "$state_home" '.path = $path' <<<"$state_mount")" ]]; then
+    printf 'Allocated state is outside the verified mount.\n' >&2
+    return 1
+  fi
+  state_identity=$(stat -c '%d:%i:%u:%a' -- "$state_home") || return
+  jq -n --arg identity "$state_identity" --arg base "$state_home/state" \
+    --argjson runnerTemp "$temp_mount" --argjson state "$allocated_mount" \
+    '{runnerTemp:$runnerTemp,state:$state,stateDirectoryIdentity:$identity,trialBase:$base}' >"$evidence/storage-topology.json"
+}
+
 campaign() {
   local mode=$1 right_path=$2 right_sha=$3 out="$evidence/$1"
   local i side target revision report rc
@@ -86,6 +169,11 @@ campaign() {
     for side in "${order[@]}"; do
       if [[ $side == a ]]; then target=$scratch/a; revision=$baseline; else target=$right_path; revision=$right_sha; fi
       report="$out/$side$i.json"
+      if [[ -L $state_home || $(stat -c '%d:%i:%u:%a' -- "$state_home") != "$state_identity" ]]; then
+        printf 'Verified trial storage changed before %s/%s%s.\n' "$mode" "$side" "$i" >&2
+        return 1
+      fi
+      mkdir -m 700 -- "$PI_SERVER_TEST_BASE" || return
       rc=0
       PI_HOSTED_NATIVE_TARGET="$target" PI_HOSTED_NATIVE_REVISION="$revision" \
         node --import tsx "$repo/scripts/performance/native-hosted-b7550.mjs" "$driver" "$engine" "$model" 1 >"$report" 2>"$out/$side$i.log" || rc=$?
@@ -95,6 +183,7 @@ campaign() {
         tail -n 10 "$out/$side$i.log" >&2
         return "$rc"
       fi
+      rmdir -- "$PI_SERVER_TEST_BASE" || return
       jq -e --slurpfile expected "$evidence/linux-fixture.json" '
         .linuxFixture == $expected[0] and .tooling.linuxFixture == $expected[0] and .inference.cachePrompt == true' "$report" >/dev/null || {
           printf 'Missing or mismatched Linux fixture identity in %s\n' "$report" >&2
@@ -161,11 +250,12 @@ main() {
   }
   logged "$evidence/candidate-metadata.log" verify_candidate_metadata
 
+  stage=prepare-storage
+  logged "$evidence/storage-preflight.log" prepare_state "$2"
+  export PI_SERVER_TEST_BASE="$state_home/state"
   scratch=$(mktemp -d "$2/n1439.XXXXXX")
-  mkdir "$scratch/t" "$scratch/npm" "$scratch/state" "$scratch/assets" "$scratch/engine"
+  mkdir "$scratch/t" "$scratch/npm" "$scratch/assets" "$scratch/engine"
   export TMPDIR="$scratch/t" npm_config_cache="$scratch/npm" UV_CACHE_DIR="$scratch/uv"
-  export PI_SERVER_TEST_BASE
-  PI_SERVER_TEST_BASE=$(realpath "$scratch/state")
   node --input-type=module -e '
     const socket = process.argv[1];
     if (Buffer.byteLength(socket) > 103) throw new Error("Fixture Unix socket exceeds 103 bytes: " + socket);
